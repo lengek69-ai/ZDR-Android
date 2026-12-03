@@ -208,7 +208,8 @@ bool debug_shader_overrides_active();
 bool debug_shader_overrides(const std::vector<const ShaderInfo*>*& shaders, const ShaderInfo*& fs,
                             std::vector<const ShaderInfo*>& swapped);
 // nvn_raster.cpp: the stencil, polygon offset, depth bounds and depth clamp commands into g_state (false for other
-// commands), and their dynamic state for the next draw (stencil reference and masks, depth bias).
+// commands), and their dynamic state for the next draw (stencil reference and masks, depth bias, depth-bounds range and
+// test enable).
 bool raster_command(const Cmd& c);
 void stencil_dynamic(VkCommandBuffer cb);
 void depth_bias_dynamic(VkCommandBuffer cb, bool slack);
