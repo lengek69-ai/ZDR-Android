@@ -398,6 +398,12 @@ bool init() {
                 load_dev_fn("vkCmdSetStencilOp", "vkCmdSetStencilOpEXT", v13, use_eds1_ext));
             g_dyn_caps.bind_vertex_buffers2 = reinterpret_cast<PFN_vkCmdBindVertexBuffers2>(
                 load_dev_fn("vkCmdBindVertexBuffers2", "vkCmdBindVertexBuffers2EXT", v13, use_eds1_ext));
+            if (g_features.depthBounds) {
+                g_dyn_caps.set_depth_bounds_test_enable =
+                    reinterpret_cast<PFN_vkCmdSetDepthBoundsTestEnable>(
+                        load_dev_fn("vkCmdSetDepthBoundsTestEnable", "vkCmdSetDepthBoundsTestEnableEXT", v13,
+                                    use_eds1_ext));
+            }
             g_dyn_caps.cull_mode = g_dyn_caps.set_cull_mode != nullptr;
             g_dyn_caps.front_face = g_dyn_caps.set_front_face != nullptr;
             g_dyn_caps.primitive_topology = g_dyn_caps.set_primitive_topology != nullptr;
@@ -406,6 +412,8 @@ bool init() {
             g_dyn_caps.depth_compare_op = g_dyn_caps.set_depth_compare_op != nullptr;
             g_dyn_caps.stencil_test_enable = g_dyn_caps.set_stencil_test_enable != nullptr;
             g_dyn_caps.stencil_op = g_dyn_caps.set_stencil_op != nullptr;
+            g_dyn_caps.depth_bounds_test_enable =
+                g_features.depthBounds && g_dyn_caps.set_depth_bounds_test_enable != nullptr;
             const char* dyn_vs = std::getenv("NX_DYNAMIC_VERTEX_STRIDE");
             g_dyn_caps.vertex_stride = (dyn_vs && dyn_vs[0] == '1') && g_dyn_caps.bind_vertex_buffers2 != nullptr;
         }
@@ -447,12 +455,13 @@ bool init() {
             g_dyn_caps.color_write_mask = g_dyn_caps.set_color_write_mask != nullptr;
         }
     }
-    log("nvn/vk: dynamic state: eds1(cull=%u front=%u topo=%u dtest=%u dwrite=%u dcmp=%u stest=%u sop=%u stride=%u) "
-        "eds2(dbias=%u prst=%u rdisc=%u) eds3(poly=%u dclamp=%u a2c=%u cbe=%u cbeq=%u cwm=%u)",
+    log("nvn/vk: dynamic state: eds1(cull=%u front=%u topo=%u dtest=%u dwrite=%u dcmp=%u stest=%u sop=%u stride=%u "
+        "dbounds=%u) eds2(dbias=%u prst=%u rdisc=%u) eds3(poly=%u dclamp=%u a2c=%u cbe=%u cbeq=%u cwm=%u)",
         g_dyn_caps.cull_mode ? 1u : 0u, g_dyn_caps.front_face ? 1u : 0u, g_dyn_caps.primitive_topology ? 1u : 0u,
         g_dyn_caps.depth_test_enable ? 1u : 0u, g_dyn_caps.depth_write_enable ? 1u : 0u,
         g_dyn_caps.depth_compare_op ? 1u : 0u, g_dyn_caps.stencil_test_enable ? 1u : 0u,
         g_dyn_caps.stencil_op ? 1u : 0u, g_dyn_caps.vertex_stride ? 1u : 0u,
+        g_dyn_caps.depth_bounds_test_enable ? 1u : 0u,
         g_dyn_caps.depth_bias_enable ? 1u : 0u, g_dyn_caps.primitive_restart_enable ? 1u : 0u,
         g_dyn_caps.rasterizer_discard_enable ? 1u : 0u, g_dyn_caps.polygon_mode ? 1u : 0u,
         g_dyn_caps.depth_clamp_enable ? 1u : 0u, g_dyn_caps.alpha_to_coverage_enable ? 1u : 0u,
