@@ -1013,6 +1013,8 @@ std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, con
     bool has_depth = key.depth_format != VK_FORMAT_UNDEFINED;
     ds.depthTestEnable = (!dc.depth_test_enable && has_depth && key.depth.depth_test) ? VK_TRUE : VK_FALSE;
     ds.depthWriteEnable = (!dc.depth_write_enable && has_depth && key.depth.depth_write) ? VK_TRUE : VK_FALSE;
+    // Depth-bounds test enable is dynamic when Vulkan 1.3 / EDS1 supports it; otherwise it stays disabled.
+    ds.depthBoundsTestEnable = VK_FALSE;
     ds.depthCompareOp = dc.depth_compare_op ? VK_COMPARE_OP_LESS : effective_depth_compare_op(key.depth);
     ds.stencilTestEnable = (!dc.stencil_test_enable && has_depth && key.depth.stencil_test && !no_stencil_flag()) ? VK_TRUE : VK_FALSE;
     if (!dc.stencil_op) {
@@ -1055,6 +1057,8 @@ std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, con
     add_dyn(VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK);
     add_dyn(VK_DYNAMIC_STATE_STENCIL_WRITE_MASK);
     add_dyn(VK_DYNAMIC_STATE_DEPTH_BIAS);
+    if (vk_features().depthBounds) add_dyn(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
+    if (dc.depth_bounds_test_enable) add_dyn(VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE);
     if (dc.cull_mode) add_dyn(VK_DYNAMIC_STATE_CULL_MODE);
     if (dc.front_face) add_dyn(VK_DYNAMIC_STATE_FRONT_FACE);
     if (dc.primitive_topology) add_dyn(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY);
