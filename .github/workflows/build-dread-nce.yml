@@ -1,0 +1,90 @@
+name: Build Metroid Dread NCE APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dread-nce-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: fix-depth-bounds
+          submodules: recursive
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676358"
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build patch unzip
+
+      - name: Fetch pinned Ryubing shader translator
+        run: |
+          mkdir -p private/third_party/ryubing
+          curl --fail --location --retry 3 \
+            https://codeberg.org/Software_arch/Ryubing/archive/a82350bb77.tar.gz \
+            | tar -xz -C private/third_party/ryubing --strip-components=1
+          test -f private/third_party/ryubing/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj
+
+      - name: Build Android ARM64 SPIR-V harness
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            mcr.microsoft.com/dotnet/sdk:10.0 \
+            sh games/p5r/tools/build_harness_android.sh
+          test -s private/build/spirv_harness_android/libspirvharness.so
+          file private/build/spirv_harness_android/libspirvharness.so
+
+      - name: Fetch Vulkan headers
+        run: |
+          git clone --depth 1 --branch v1.4.357 \
+            https://github.com/KhronosGroup/Vulkan-Headers.git \
+            private/third_party/Vulkan-Headers-1.4.357
+          test -f private/third_party/Vulkan-Headers-1.4.357/include/vulkan/vulkan.h
+
+      - name: Build Dread NCE release APK
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          VULKAN_SDK: ${{ github.workspace }}/private/third_party/Vulkan-Headers-1.4.357
+        run: |
+          cmake --version
+          ninja --version
+          java -version
+          bash android/build_apk.sh --game dread --nce --release
+          test -s private/dread/apk_nce/dread.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose private/dread/apk_nce/dread.apk
+          sha256sum private/dread/apk_nce/dread.apk
+          file private/dread/apk_nce/dread.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: metroid-dread-nce-arm64
+          path: private/dread/apk_nce/dread.apk
+          if-no-files-found: error
+          retention-days: 14
