@@ -147,6 +147,8 @@ struct Bound {
     VkFrontFace front_face = VK_FRONT_FACE_MAX_ENUM;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     VkBool32 depth_test = VK_FALSE, depth_write = VK_FALSE, stencil_test = VK_FALSE;
+    VkBool32 depth_bounds_test_enable = VK_FALSE;
+    float depth_bounds_range[2] = {-1.0f, -1.0f};
     VkCompareOp depth_compare = VK_COMPARE_OP_MAX_ENUM;
     VkStencilOpState stencil_ops[2]{};
     VkBool32 depth_bias_enable = VK_FALSE;
@@ -1145,6 +1147,21 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
     bias[3] = slack;
     if (differs(std::memcmp(b.bias, bias, sizeof bias) != 0))
         depth_bias_dynamic(cb, slack), std::memcpy(b.bias, bias, sizeof bias);  // (nvn_raster.cpp)
+
+    if (vk_features().depthBounds) {
+        const float min_depth = s.depth_bounds_range[0];
+        const float max_depth = s.depth_bounds_range[1];
+        if (differs(b.depth_bounds_range[0] != min_depth || b.depth_bounds_range[1] != max_depth)) {
+            p_vkCmdSetDepthBounds(cb, min_depth, max_depth);
+            b.depth_bounds_range[0] = min_depth;
+            b.depth_bounds_range[1] = max_depth;
+        }
+    }
+    if (dc.depth_bounds_test_enable) {
+        const VkBool32 enabled = s.depth_bounds ? VK_TRUE : VK_FALSE;
+        if (differs(b.depth_bounds_test_enable != enabled))
+            dc.set_depth_bounds_test_enable(cb, enabled), b.depth_bounds_test_enable = enabled;
+    }
 
     if (dc.cull_mode) {
         const VkCullModeFlags cm = vk_cull(s.polygon.cull);
