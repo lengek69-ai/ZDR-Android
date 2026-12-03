@@ -107,12 +107,26 @@ bool raster_command(const Cmd& c) {
             }
             return true;
         case Cmd::SetDepthBounds: {
-            // Recorded only: MoltenVK has no depthBounds feature (Metal has no depth bounds test), and Wonder keeps
-            // it disabled. Logged once if a game ever enables it.
-            s.depth_bounds = c.n != 0, s.depth_bounds_range[0] = c.f[0], s.depth_bounds_range[1] = c.f[1];
+            const bool enabled = c.n != 0;
+            if (s.depth_bounds != enabled || s.depth_bounds_range[0] != c.f[0] ||
+                s.depth_bounds_range[1] != c.f[1]) {
+                s.depth_bounds = enabled;
+                s.depth_bounds_range[0] = c.f[0];
+                s.depth_bounds_range[1] = c.f[1];
+                replay::g_dynamic_state_version++;
+            }
             static std::atomic<bool> logged{false};
-            if (s.depth_bounds && !logged.exchange(true))
-                log("nvn: depth bounds test enabled (%g..%g), not applied", c.f[0], c.f[1]);
+            if (enabled && !logged.exchange(true)) {
+                if (!vk_features().depthBounds) {
+                    log("nvn: depth bounds test requested (%g..%g), unsupported by this Vulkan device", c.f[0],
+                        c.f[1]);
+                } else if (!vk_dynamic_caps().depth_bounds_test_enable) {
+                    log("nvn: depth bounds test requested (%g..%g), dynamic enable unavailable; test remains off",
+                        c.f[0], c.f[1]);
+                } else {
+                    log("nvn: depth bounds test enabled (%g..%g), applied dynamically", c.f[0], c.f[1]);
+                }
+            }
             return true;
         }
         case Cmd::SetDepthClamp:
