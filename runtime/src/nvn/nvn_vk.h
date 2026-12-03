@@ -89,6 +89,7 @@ struct DynamicStateCaps {
     bool stencil_test_enable = false;
     bool stencil_op = false;
     bool vertex_stride = false;
+    bool depth_bounds_test_enable = false;
 
     bool depth_bias_enable = false;
     bool primitive_restart_enable = false;
@@ -110,6 +111,7 @@ struct DynamicStateCaps {
     PFN_vkCmdSetStencilTestEnable set_stencil_test_enable = nullptr;
     PFN_vkCmdSetStencilOp set_stencil_op = nullptr;
     PFN_vkCmdBindVertexBuffers2 bind_vertex_buffers2 = nullptr;
+    PFN_vkCmdSetDepthBoundsTestEnable set_depth_bounds_test_enable = nullptr;
 
     PFN_vkCmdSetDepthBiasEnable set_depth_bias_enable = nullptr;
     PFN_vkCmdSetPrimitiveRestartEnable set_primitive_restart_enable = nullptr;
