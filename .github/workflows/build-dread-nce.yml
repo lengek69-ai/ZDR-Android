@@ -31,6 +31,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
 
       - name: Install Android build packages
         run: |
@@ -53,11 +55,15 @@ jobs:
 
       - name: Build Android ARM64 SPIR-V harness
         run: |
+          mkdir -p private/build-tools
+          curl --fail --location --retry 3 \
+            https://raw.githubusercontent.com/Brandon04Gonzalez/p5r-android/6a0a13b9af5df3b5dc45d9d5b61bad7f78e3df4e/games/p5r/tools/build_harness_android.sh \
+            -o private/build-tools/build_harness_android.sh
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/src" \
             -w /src \
             mcr.microsoft.com/dotnet/sdk:10.0 \
-            sh games/p5r/tools/build_harness_android.sh
+            sh private/build-tools/build_harness_android.sh
           test -s private/build/spirv_harness_android/libspirvharness.so
           file private/build/spirv_harness_android/libspirvharness.so
 
