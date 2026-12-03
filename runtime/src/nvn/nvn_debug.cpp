@@ -444,6 +444,11 @@ struct Snap {
     uint32_t w = 0, h = 0;
     uint64_t draw = 0;
     uint32_t raw_format = 0;  // NX_SNAP_RAW: the texels as stored (4-byte formats), written as .raw
+    bool probe = false;
+    char stage[24] = {};
+    uint64_t texture = 0;
+    uint32_t source_format = 0, level = 0, layer = 0;
+    uint32_t source_w = 0, source_h = 0;
 };
 std::vector<Snap> g_snaps;
 
@@ -527,6 +532,54 @@ void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw) {
     g_snaps.push_back(snap);
 }
 
+// Targeted attachment probe. Like NX_SNAP_DRAWS, this records a blit/copy in the active submit and
+// consumes it only after that submit's fence; it never waits or maps memory during rendering.
+void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const char* stage,
+                          uint64_t texture, VkFormat format, uint32_t level, uint32_t layer) {
+    if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_COLOR_BIT) || level >= img.levels || layer >= img.layers) return;
+    VkFormatProperties src_props{}, dst_props{};
+    p_vkGetPhysicalDeviceFormatProperties(vk_physical(), img.format, &src_props);
+    p_vkGetPhysicalDeviceFormatProperties(vk_physical(), VK_FORMAT_R8G8B8A8_UNORM, &dst_props);
+    if (!(src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+        !(dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+        log("attachment probe: skip %s draw %llu tex %llx vkfmt %d: blit unsupported (src features 0x%x, dst 0x%x)",
+            stage ? stage : "capture", (unsigned long long)draw, (unsigned long long)texture, int(img.format),
+            src_props.optimalTilingFeatures, dst_props.optimalTilingFeatures);
+        return;
+    }
+    const uint32_t mip_w = std::max(1u, img.width >> level), mip_h = std::max(1u, img.height >> level);
+    constexpr uint32_t kRegion = 64;
+    const uint32_t w = std::min(kRegion, mip_w), h = std::min(kRegion, mip_h);
+    const int32_t x = int32_t((mip_w - w) / 2), y = int32_t((mip_h - h) / 2);
+    Snap snap;
+    snap.w = w, snap.h = h, snap.draw = draw, snap.probe = true;
+    snap.texture = texture, snap.source_format = uint32_t(format), snap.level = level, snap.layer = layer;
+    snap.source_w = mip_w, snap.source_h = mip_h;
+    std::snprintf(snap.stage, sizeof snap.stage, "%s", stage ? stage : "capture");
+    if (!make_scratch(snap.s, w, h)) { snap.s.destroy(vk_device()); return; }
+    const VkImageLayout back = img.layout;
+    transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    GpuImage dst;
+    dst.image = snap.s.image;
+    dst.format = VK_FORMAT_R8G8B8A8_UNORM;
+    transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
+    blit.srcOffsets[0] = {x, y, 0};
+    blit.srcOffsets[1] = {x + int32_t(w), y + int32_t(h), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {int32_t(w), int32_t(h), 1};
+    p_vkCmdBlitImage(cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.s.image,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {w, h, 1};
+    p_vkCmdCopyImageToBuffer(cb, snap.s.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.s.buffer, 1, &copy);
+    if (back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb, img, back);
+    g_snaps.push_back(snap);
+}
+
 bool debug_snapshots_pending() { return !g_snaps.empty(); }
 
 void debug_snapshots_write() {  // after the submit's fence
@@ -555,6 +608,28 @@ void debug_snapshots_write() {  // after the submit's fence
                 std::fwrite(p, 4, size_t(snap.w) * snap.h, f);
                 std::fclose(f);
             }
+            p_vkUnmapMemory(vk_device(), snap.s.buffer_memory);
+        } else if (snap.probe && p_vkMapMemory(vk_device(), snap.s.buffer_memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS) {
+            const uint8_t* rgba = static_cast<const uint8_t*>(p);
+            uint8_t lo[4] = {255, 255, 255, 255}, hi[4] = {};
+            uint64_t nonzero = 0, hash = 1469598103934665603ull;
+            const uint64_t pixels = uint64_t(snap.w) * snap.h;
+            for (uint64_t i = 0; i < pixels; ++i) {
+                bool nz = false;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint8_t v = rgba[i * 4 + c];
+                    lo[c] = std::min(lo[c], v), hi[c] = std::max(hi[c], v), nz |= v != 0;
+                    hash = (hash ^ v) * 1099511628211ull;
+                }
+                nonzero += nz;
+            }
+            const uint64_t center = (uint64_t(snap.h / 2) * snap.w + snap.w / 2) * 4;
+            log("attachment probe: %s draw %llu tex %llx vkfmt %u source %ux%u mip %u layer %u region %ux%u RGBA8 min %u,%u,%u,%u max %u,%u,%u,%u nonzero %llu/%llu sample %u,%u,%u,%u hash %016llx",
+                snap.stage, (unsigned long long)snap.draw, (unsigned long long)snap.texture, snap.source_format,
+                snap.source_w, snap.source_h, snap.level, snap.layer, snap.w, snap.h, lo[0], lo[1], lo[2], lo[3],
+                hi[0], hi[1], hi[2], hi[3],
+                (unsigned long long)nonzero, (unsigned long long)pixels, rgba[center], rgba[center + 1],
+                rgba[center + 2], rgba[center + 3], (unsigned long long)hash);
             p_vkUnmapMemory(vk_device(), snap.s.buffer_memory);
         } else if (!snap.raw_format) {
             write_ppm(snap.s, snap.w, snap.h, 0, snap.draw);  // frames/00000_<draw in hex>.ppm

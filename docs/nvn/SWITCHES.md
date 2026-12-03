@@ -35,6 +35,8 @@ README.
 | `NX_TRACE_GLYPHS=1` | with the draw trace: the first glyph records of text draws, the atlas memory at their UVs, the sampler | nvn_draw.cpp |
 | `NX_SWAP_FS=<from>:<to>` | draws with fragment shader `<from>` use `<to>` (already loaded): shows what a draw covers | nvn_draw.cpp |
 | `NX_SNAP_DRAWS=<n>,<n>` | mid-frame snapshots: colour target 0 right after those draws → `frames/00000_<draw hex>.ppm` (use `seq -f %.0f`: macOS `seq` prints big numbers in scientific notation) | nvn_debug.cpp |
+| `NX_TRACE_ATTACHMENTS=<n>,<n>` | targeted MRT probe: logs effective draw/attachment state, captures each MRT at its natural pass end, then logs the first later draw sampling each image and captures that consumer pass output; centered 64×64 RGBA8 statistics are emitted after the submit fence | nvn_draw.cpp, nvn_debug.cpp |
+| `NX_TRACE_ATTACHMENTS_IMMEDIATE=1` | optional disruptive mode: ends the render pass immediately after the selected draw before capturing; may affect timing and tile-store behavior | nvn_draw.cpp |
 | `NX_SNAP_FS=<hash>,...[@<draw>]` | snapshots after draws with those fragment shaders (8 at most), from draw `<draw>` on | nvn_draw.cpp |
 | `NX_SNAP_FS_BEFORE=<hash>[@<draw>]` | snapshot of colour target 0 *before* such a draw (what a feedback pass like a tonemap reads) | nvn_draw.cpp |
 | `NX_TRACE_VS_BLOCKS=1` | with the draw trace: the vertex stage's uniform blocks (camera block rows, c4..c6) | nvn_draw.cpp |

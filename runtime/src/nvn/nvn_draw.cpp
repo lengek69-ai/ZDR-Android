@@ -94,6 +94,71 @@ bool narrow_pass_barrier() {
 void vertex_read_barrier(VkCommandBuffer cb, const ShaderInfo* vs);  // the open pass is a render pass object (nvn_renderpass.cpp), not dynamic rendering
 Targets g_pass;           // what the open pass renders to
 GpuImage* g_pass_images[9];  // their images (8: depth), resolved once per pass for gather_textures
+VkImageLayout g_pass_layout_before[9]{};
+VkAttachmentLoadOp g_pass_color_load[8]{};
+VkAttachmentStoreOp g_pass_color_store[8]{};
+VkAttachmentLoadOp g_pass_depth_load{};
+VkAttachmentStoreOp g_pass_depth_store{};
+VkAttachmentLoadOp g_pass_stencil_load{};
+VkAttachmentStoreOp g_pass_stencil_store{};
+struct AttachmentProbeTarget {
+    uint64_t texture = 0;
+    GpuImage* image = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t level = 0, layer = 0;
+    bool captured = false, consumed = false;
+};
+AttachmentProbeTarget g_probe_targets[8]{};
+uint32_t g_probe_count = 0, g_probe_consumer_outputs = 0;
+uint64_t g_probe_draw = 0;
+bool g_probe_active = false;
+
+bool probe_draw_wanted(uint64_t draw) {
+    static const std::vector<uint64_t> draws = [] {
+        std::vector<uint64_t> v;
+        const char* e = std::getenv("NX_TRACE_ATTACHMENTS");
+        while (e && *e) {
+            char* end = nullptr;
+            uint64_t n = std::strtoull(e, &end, 10);
+            if (end == e) break;
+            v.push_back(n);
+            e = *end == ',' ? end + 1 : *end ? nullptr : end;
+        }
+        return v;
+    }();
+    return std::find(draws.begin(), draws.end(), draw) != draws.end();
+}
+
+bool probe_immediate() {
+    static const bool on = std::getenv("NX_TRACE_ATTACHMENTS_IMMEDIATE") &&
+                           std::strcmp(std::getenv("NX_TRACE_ATTACHMENTS_IMMEDIATE"), "0") != 0;
+    return on;
+}
+
+void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
+    for (uint32_t k = 0; k < g_probe_count; ++k) {
+        AttachmentProbeTarget& p = g_probe_targets[k];
+        bool present = false;
+        for (uint32_t j = 0; j < g_pass.color_count; ++j) present |= p.image && g_pass_images[j] == p.image;
+        if (!p.captured && present) {
+            char label[24];
+            std::snprintf(label, sizeof label, "%s-MRT%u", stage, k);
+            debug_probe_snapshot(cb, *p.image, g_probe_draw, label, p.texture, p.format, p.level, p.layer);
+            p.captured = true;
+        }
+    }
+    if (g_probe_consumer_outputs) {
+        for (uint32_t k = 0; k < g_pass.color_count; ++k) {
+            GpuImage* img = g_pass_images[k];
+            if (!img || !g_pass.colors[k]) continue;
+            char label[24];
+            std::snprintf(label, sizeof label, "consumer-MRT%u", k);
+            debug_probe_snapshot(cb, *img, g_probe_draw, label, g_pass.colors[k], img->format,
+                                 g_pass.views.level[k], g_pass.views.layer[k]);
+        }
+        g_probe_consumer_outputs = 0;
+    }
+}
 uint32_t g_pass_written = 0;  // targets the open pass's draws wrote: bit c colour c, bit 8 depth
 uint64_t g_pass_draws = 0;    // draws in the open pass (NX_EXP_RP split)
 static thread_local bool s_pass_linear_noted = false;
@@ -398,6 +463,7 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t, bool allow_crop = fal
         colors[k].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         GpuImage* img = t.colors[k] ? image_of(t.colors[k]) : nullptr;
         g_pass_images[k] = img;
+        g_pass_layout_before[k] = img ? img->layout : VK_IMAGE_LAYOUT_UNDEFINED;
         if (!img) continue;
         if (img->layout == VK_IMAGE_LAYOUT_UNDEFINED && !load_undefined) fresh |= 1u << k;
         transition(cb, *img, VK_IMAGE_LAYOUT_GENERAL);  // rendered images stay GENERAL (sampled while rendered)
@@ -418,11 +484,14 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t, bool allow_crop = fal
         colors[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         colors[k].loadOp = fresh >> k & 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         colors[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        g_pass_color_load[k] = colors[k].loadOp;
+        g_pass_color_store[k] = colors[k].storeOp;
         extent = {std::min(extent.width, std::max(1u, img->width >> level)),
                   std::min(extent.height, std::max(1u, img->height >> level))};
     }
     GpuImage* dimg = t.depth ? image_of(t.depth) : nullptr;
     g_pass_images[8] = dimg;
+    g_pass_layout_before[8] = dimg ? dimg->layout : VK_IMAGE_LAYOUT_UNDEFINED;
     if (dimg && dimg->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
         if (dimg->layout == VK_IMAGE_LAYOUT_UNDEFINED && !load_undefined) fresh |= 1u << 8;
         transition(cb, *dimg, VK_IMAGE_LAYOUT_GENERAL);
@@ -529,6 +598,10 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t, bool allow_crop = fal
             }
         }
     }
+    g_pass_depth_load = depth.loadOp;
+    g_pass_depth_store = depth.storeOp;
+    g_pass_stencil_load = stencil.loadOp;
+    g_pass_stencil_store = stencil.storeOp;
     pass_census(t, colors, formats, dimg, depth, stencil, render_area);  // NX_PASS_CENSUS
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, render_area};
@@ -1079,6 +1152,54 @@ inline void effective_draw_state_overrides(const Targets& t, bool tex_empty, Ble
             if (live & kLiveUiAone) b.src_a = 2;  // NVN ONE
         }
     }
+}
+
+void probe_log_selected_draw(const Targets& t, const ShaderInfo* vs, const ShaderInfo* fs) {
+    g_probe_count = std::min<uint32_t>(t.color_count, 8);
+    g_probe_active = true;
+    BlendTarget blend[8]; ChannelMaskInfo mask{}; DepthStencilInfo depth{};
+    effective_draw_state_overrides(t, g_textures.active_handles().empty(), blend, mask, depth);
+    log("attachment probe: selected draw %llu pass %llu attachments %u extent %ux%u renderArea %ux%u viewport %.2f,%.2f %.2fx%.2f scissor %d,%d %ux%u",
+        (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial, g_probe_count, g_pass_extent.width,
+        g_pass_extent.height, g_pass_render_area.width, g_pass_render_area.height, g_bound.viewport.x,
+        g_bound.viewport.y, g_bound.viewport.width, g_bound.viewport.height, g_bound.scissor.offset.x,
+        g_bound.scissor.offset.y, g_bound.scissor.extent.width, g_bound.scissor.extent.height);
+    for (uint32_t k = 0; k < g_probe_count; ++k) {
+        GpuImage* img = g_pass_images[k];
+        const uint32_t level = img && img->levels ? std::min<uint32_t>(t.views.level[k], img->levels - 1) : 0;
+        g_probe_targets[k] = {t.colors[k], img, img ? img->format : VK_FORMAT_UNDEFINED,
+                              level, t.views.layer[k], false, false};
+        const BlendTarget& b = blend[k];
+        const VkColorBlendEquationEXT eq = vk_blend_equation(b, ((s_cached_ufloat_colors >> k) & 1) && !ufloat_raw());
+        log("attachment probe: MRT%u texture %llx image %p vkfmt %d viewfmt %d dims %ux%u mip %u layer %u layout %d->GENERAL load %d store %d writeMask 0x%x blend %u factors %u,%u,%u,%u ops %u,%u vkEq %d,%d factors %d,%d,%d,%d",
+            k, (unsigned long long)t.colors[k], (void*)img, img ? int(img->format) : int(VK_FORMAT_UNDEFINED),
+            img ? int(view_format(*img, t.views.format[k])) : int(VK_FORMAT_UNDEFINED),
+            img ? std::max(1u, img->width >> level) : 0, img ? std::max(1u, img->height >> level) : 0, level,
+            t.views.layer[k],
+            int(g_pass_layout_before[k]), int(g_pass_color_load[k]), int(g_pass_color_store[k]), mask.mask[k] & 0xF,
+            g_state.color.blend_enable[k], b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.eq_rgb, b.eq_a,
+            int(eq.colorBlendOp), int(eq.alphaBlendOp), int(eq.srcColorBlendFactor), int(eq.dstColorBlendFactor),
+            int(eq.srcAlphaBlendFactor), int(eq.dstAlphaBlendFactor));
+    }
+    const VkCompareOp cmp = effective_depth_compare_op(depth);
+    log("attachment probe: shaders vs %s fs %s depth test %u write %u nvnFunc %u vkFunc %d stencil %u format %d layout %d->GENERAL load/store depth %d/%d stencil %d/%d depthBounds %u range %.4f..%.4f",
+        vs ? vs->hash.c_str() : "-", fs ? fs->hash.c_str() : "-", depth.depth_test, depth.depth_write,
+        depth.depth_func, int(cmp), depth.stencil_test,
+        g_pass_images[8] ? int(g_pass_images[8]->format) : int(VK_FORMAT_UNDEFINED), int(g_pass_layout_before[8]),
+        int(g_pass_depth_load), int(g_pass_depth_store), int(g_pass_stencil_load), int(g_pass_stencil_store),
+        depth.depth_test && g_state.depth_bounds && vk_features().depthBounds, g_state.depth_bounds_range[0],
+        g_state.depth_bounds_range[1]);
+    for (uint32_t f = 0; f < 2; ++f)
+        log("attachment probe: stencil %s func %u ops fail/depthFail/pass %u/%u/%u ref %u compareMask 0x%x writeMask 0x%x",
+            f ? "back" : "front", depth.stencil_func[f], depth.stencil_fail[f], depth.depth_fail[f],
+            depth.depth_pass[f], g_state.stencil_ref[f], g_state.stencil_compare_mask[f], g_state.stencil_write_mask[f]);
+    VkStencilOpState stencil[2]{};
+    effective_stencil_ops(depth, g_state.polygon.cull, stencil);
+    for (uint32_t f = 0; f < 2; ++f)
+        log("attachment probe: effective stencil %s vkFunc %d vkOps %d/%d/%d ref %u compareMask 0x%x writeMask 0x%x",
+            f ? "back" : "front", int(stencil[f].compareOp), int(stencil[f].failOp), int(stencil[f].depthFailOp),
+            int(stencil[f].passOp), g_state.stencil_ref[f], g_state.stencil_compare_mask[f],
+            g_state.stencil_write_mask[f]);
 }
 
 void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, const Targets& t, uint32_t mode,
@@ -2024,6 +2145,33 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         if (q) zero_draws_end(cb);
     }
     g_stats.done++;
+    if (probe_draw_wanted(g_stats.done)) {
+        g_probe_draw = g_stats.done;
+        g_probe_consumer_outputs = 0;
+        probe_log_selected_draw(t, vs, fs);
+        if (probe_immediate()) {
+            log("attachment probe: IMMEDIATE mode ends/resumes the render pass after draw %llu; pass splitting may affect timing or tile-store behavior",
+                (unsigned long long)g_probe_draw);
+            draw_end_rendering(cb, 6);
+        }
+    } else if (g_probe_active && g_stats.done > g_probe_draw) {
+        uint32_t first = 0;
+        for (const ResolvedTexture& r : g_textures.active_resolved()) {
+            if (!r.gpu_image || !r.texture) continue;
+            for (uint32_t k = 0; k < g_probe_count; ++k) {
+                AttachmentProbeTarget& p = g_probe_targets[k];
+                if (!p.consumed && p.image == r.gpu_image) {
+                    p.consumed = true;
+                    first |= 1u << k;
+                    log("attachment probe: first consumer MRT%u at draw %llu shaderVS %s shaderFS %s sampled texture %llx image %p view %p sampler %p layout %d ready %u",
+                        k, (unsigned long long)g_stats.done, vs ? vs->hash.c_str() : "-",
+                        fs ? fs->hash.c_str() : "-", (unsigned long long)r.texture, (void*)r.gpu_image,
+                        (void*)r.vk_view, (void*)r.vk_sampler, int(r.vk_layout), r.ready_cached);
+                }
+            }
+        }
+        if (first) g_probe_consumer_outputs |= first;
+    }
     if (g_pass_draws++ == 0 && (exp_render_pass() & 4)) pass_end_only(cb, 9);  // NX_EXP_RP split: one more store and load
     if (gpu_profile_on())
         gpu_profile_count(0, uint64_t(uint32_t(indexed ? c.i[0] : c.i[1])) * uint64_t(std::max(1, c.i[3])));
@@ -2295,6 +2443,7 @@ void pass_end_only(VkCommandBuffer cb, int reason) {
         p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
         g_vertex_pending |= narrow_pass_barrier();
     }
+    if (g_probe_active) probe_capture_pass(cb, probe_immediate() ? "immediate" : "producer-pass-end");
     g_pass_serial++;
     for (uint32_t k = 0; k < 9; k++)  // this pass's targets only (the other slots may name freed images)
         if ((k < g_pass.color_count || (k == 8 && g_pass.depth)) && g_pass_images[k])
