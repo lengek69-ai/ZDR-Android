@@ -1,6 +1,8 @@
 name: Build Metroid Dread NCE APK
 
 on:
+  push:
+    branches: [fix-depth-bounds]
   workflow_dispatch:
 
 permissions:
@@ -68,10 +70,9 @@ jobs:
 
       - name: Build Dread NCE release APK
         env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
           VULKAN_SDK: ${{ github.workspace }}/private/third_party/Vulkan-Headers-1.4.357
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           cmake --version
           ninja --version
           java -version
