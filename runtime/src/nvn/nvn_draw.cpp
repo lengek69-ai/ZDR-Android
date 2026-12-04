@@ -107,7 +107,9 @@ struct AttachmentProbeTarget {
     GpuImage* image = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t level = 0, layer = 0;
-    bool captured = false, consumed = false;
+    bool captured = false, consumed = false, overwritten = false;
+    uint64_t overwrite_draw = 0, overwrite_pass = 0;
+    uint32_t overwrite_target = UINT32_MAX;
 };
 AttachmentProbeTarget g_probe_targets[8]{};
 uint32_t g_probe_count = 0, g_probe_consumer_outputs = 0;
@@ -158,6 +160,7 @@ bool probe_immediate() {
     return on;
 }
 
+
 void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
     for (uint32_t k = 0; k < g_probe_count; ++k) {
         AttachmentProbeTarget& p = g_probe_targets[k];
@@ -166,8 +169,8 @@ void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
         if (!p.captured && present) {
             char label[48];
             std::snprintf(label, sizeof label, "%s", stage);
-            debug_probe_snapshot(cb, *p.image, g_probe_draw, g_pass_serial, label, p.texture, p.format,
-                                 p.level, p.layer, k, k, nullptr, nullptr);
+            debug_probe_snapshot(cb, *p.image, g_probe_draw, g_pass_serial, g_frame.load(std::memory_order_relaxed),
+                                 label, p.texture, p.format, p.level, p.layer, k, k);
             p.captured = true;
         }
     }
@@ -175,17 +178,27 @@ void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
         for (uint32_t k = 0; k < g_pass.color_count; ++k) {
             GpuImage* img = g_pass_images[k];
             if (!img || !g_pass.colors[k]) continue;
-            char label[512] = "consumer";
-            size_t used = std::strlen(label);
+            char details[1024] = {};
+            size_t used = 0;
             for (uint32_t source = 0; source < g_probe_count; ++source) if (g_probe_consumer_sources & (1u << source)) {
-                int n = std::snprintf(label + used, sizeof(label) - used, "_src%u_d%llu_vs%s_fs%s", source,
+                const AttachmentProbeTarget& source_target = g_probe_targets[source];
+                int n = std::snprintf(details + used, sizeof(details) - used,
+                    "%sMRT%u draw=%llu VS=%s FS=%s overwritten=%u@%llu/%llu/out%u",
+                    used ? "; " : "", source,
                     (unsigned long long)g_probe_first_consumer_draw[source],
-                    g_probe_first_consumer_vs[source].c_str(), g_probe_first_consumer_fs[source].c_str());
-                if (n > 0) used = std::min(sizeof(label) - 1, used + size_t(n));
+                    g_probe_first_consumer_vs[source].c_str(), g_probe_first_consumer_fs[source].c_str(),
+                    source_target.overwritten, (unsigned long long)source_target.overwrite_draw,
+                    (unsigned long long)source_target.overwrite_pass, source_target.overwrite_target);
+                if (n > 0) used = std::min(sizeof(details) - 1, used + size_t(n));
             }
-            debug_probe_snapshot(cb, *img, g_probe_draw, g_pass_serial, label, g_pass.colors[k], img->format,
-                                 g_pass.views.level[k], g_pass.views.layer[k], UINT32_MAX, k,
-                                 nullptr, nullptr);
+            char label[48];
+            std::snprintf(label, sizeof(label), "consumer_srcmask%02x", g_probe_consumer_sources);
+            log("attachment probe: consumer output pass %llu target %u texture %llx producerDraw %llu sources [%s] stage %s",
+                (unsigned long long)g_pass_serial, k, (unsigned long long)g_pass.colors[k],
+                (unsigned long long)g_probe_draw, details, label);
+            debug_probe_snapshot(cb, *img, g_probe_draw, g_pass_serial, g_frame.load(std::memory_order_relaxed),
+                                 label, g_pass.colors[k], img->format, g_pass.views.level[k], g_pass.views.layer[k],
+                                 UINT32_MAX, k);
         }
         g_probe_consumer_outputs = 0;
         g_probe_consumer_sources = 0;
@@ -1189,6 +1202,106 @@ inline void effective_draw_state_overrides(const Targets& t, bool tex_empty, Ble
     }
 }
 
+void probe_log_consumer_state(uint64_t draw, uint32_t sources, const Targets& t,
+                              const ShaderInfo* vs, const ShaderInfo* fs) {
+    BlendTarget blend[8]{};
+    ChannelMaskInfo mask{};
+    DepthStencilInfo depth{};
+    effective_draw_state_overrides(t, g_textures.active_handles().empty(), blend, mask, depth);
+    log("attachment probe: consumer-state draw=%llu pass=%llu sourceMask=0x%02x VS=%s FS=%s colors=%u requestedDepth(test=%u write=%u func=%u bounds=%u %.6g..%.6g) effectiveDepth(test=%u write=%u func=%u VK(test=%u write=%u compare=%d bounds=%u %.6g..%.6g)) stencil=%u VKstencil=%u",
+        (unsigned long long)draw, (unsigned long long)g_pass_serial, sources,
+        vs ? vs->hash.c_str() : "-", fs ? fs->hash.c_str() : "-", t.color_count,
+        g_state.depth.depth_test, g_state.depth.depth_write, g_state.depth.depth_func,
+        g_state.depth_bounds, g_state.depth_bounds_range[0], g_state.depth_bounds_range[1],
+        depth.depth_test, depth.depth_write, depth.depth_func, g_bound.depth_test, g_bound.depth_write,
+        int(g_bound.depth_compare), g_bound.depth_bounds_test_enable,
+        g_bound.depth_bounds_range[0], g_bound.depth_bounds_range[1], depth.stencil_test, g_bound.stencil_test);
+    log("attachment probe: consumer-stencil draw=%llu requested front(func=%u fail=%u depthFail=%u pass=%u) back(func=%u fail=%u depthFail=%u pass=%u) effectiveVK front(func=%d fail=%d depthFail=%d pass=%d) back(func=%d fail=%d depthFail=%d pass=%d) reference=%u,%u compareMask=%#x,%#x writeMask=%#x,%#x",
+        (unsigned long long)draw,
+        depth.stencil_func[0], depth.stencil_fail[0], depth.depth_fail[0], depth.depth_pass[0],
+        depth.stencil_func[1], depth.stencil_fail[1], depth.depth_fail[1], depth.depth_pass[1],
+        int(g_bound.stencil_ops[0].compareOp), int(g_bound.stencil_ops[0].failOp),
+        int(g_bound.stencil_ops[0].depthFailOp), int(g_bound.stencil_ops[0].passOp),
+        int(g_bound.stencil_ops[1].compareOp), int(g_bound.stencil_ops[1].failOp),
+        int(g_bound.stencil_ops[1].depthFailOp), int(g_bound.stencil_ops[1].passOp),
+        g_bound.stencil[0], g_bound.stencil[3], g_bound.stencil[1], g_bound.stencil[4],
+        g_bound.stencil[2], g_bound.stencil[5]);
+    GpuImage* ds_img = g_pass_images[8];
+    log("attachment probe: consumer-depth-target draw=%llu pass=%llu texture=%llx image=%p VkFormat=%d NVNFormat=%x dims=%ux%u loadDepth=%d storeDepth=%d loadStencil=%d storeStencil=%d",
+        (unsigned long long)draw, (unsigned long long)g_pass_serial, (unsigned long long)t.depth,
+        (void*)ds_img, ds_img ? int(ds_img->format) : int(VK_FORMAT_UNDEFINED),
+        ds_img ? ds_img->nvn_format : 0, ds_img ? ds_img->width : 0, ds_img ? ds_img->height : 0,
+        int(g_pass_depth_load), int(g_pass_depth_store), int(g_pass_stencil_load), int(g_pass_stencil_store));
+    for (uint32_t k = 0; k < t.color_count && k < 8; ++k) {
+        GpuImage* img = g_pass_images[k];
+        Texture* tx = t.colors[k] ? get<Texture>(t.colors[k]) : nullptr;
+        const VkColorBlendEquationEXT& eq = g_bound.blend_eq[k];
+        log("attachment probe: consumer-target draw=%llu pass=%llu output=%u texture=%llx NVNFormat=%x image=%p imageNVNFormat=%x VkFormat=%d NVNViewFormat=%u actualViewFormat=%d dims=%ux%u level=%u layer=%u load=%d store=%d writeMask=0x%x blend=%u vkBlend=%d factors=%d,%d,%d,%d ops=%d,%d",
+            (unsigned long long)draw, (unsigned long long)g_pass_serial, k,
+            (unsigned long long)t.colors[k], tx ? tx->format : 0, (void*)img, img ? img->nvn_format : 0,
+            img ? int(img->format) : int(VK_FORMAT_UNDEFINED),
+            t.views.format[k], img ? int(view_format(*img, t.views.format[k])) : int(VK_FORMAT_UNDEFINED),
+            img ? img->width : 0, img ? img->height : 0, t.views.level[k], t.views.layer[k],
+            int(g_pass_color_load[k]), int(g_pass_color_store[k]), mask.mask[k], g_state.color.blend_enable[k],
+            g_bound.blend_enable[k], int(eq.srcColorBlendFactor), int(eq.dstColorBlendFactor),
+            int(eq.srcAlphaBlendFactor), int(eq.dstAlphaBlendFactor), int(eq.colorBlendOp), int(eq.alphaBlendOp));
+    }
+    const auto& bindings = g_textures.active_bindings();
+    const auto& resolved = g_textures.active_resolved();
+    const auto& handles = g_textures.active_handles();
+    for (size_t i = 0; i < bindings.size() && i < resolved.size(); ++i) {
+        const auto [shader, binding] = bindings[i];
+        if (!shader || !binding || binding->set != 2) continue;
+        const ResolvedTexture& r = resolved[i];
+        const SamplerInfo& s = r.sampler;
+        GpuImage* img = r.gpu_image;
+        log("attachment probe: consumer-descriptor draw=%llu pass=%llu stage=%s shader=%s set=%u binding=%u descriptorType=%u imageDim=%u depth=%u arrayed=%u NVNsource=%s index=%d bank=%d word=%d handle=%llx texture=%llx image=%p VkImage=%p VkImageView=%p VkSampler=%p layout=%d ready=%u imageVkFormat=%d imageNVNFormat=%x dims=%ux%u viewFormat=%u viewSwizzle=%08x textureSwizzle=%u,%u,%u,%u sampler(min=%u mag=%u wrap=%u,%u,%u compareMode=%u compareFunc=%u lod=%.6g..%.6g bias=%.6g aniso=%.6g)",
+            (unsigned long long)draw, (unsigned long long)g_pass_serial, stage_name(shader->stage),
+            shader->hash.c_str(), binding->set, binding->binding, unsigned(binding->type), binding->image.dim,
+            binding->image.depth, binding->image.arrayed, source_name(binding->nvn.source), binding->nvn.index,
+            binding->nvn.bank, binding->nvn.word, (unsigned long long)(i < handles.size() ? handles[i] : 0),
+            (unsigned long long)r.texture, (void*)img, (void*)r.vk_image, (void*)r.vk_view,
+            (void*)r.vk_sampler, int(r.vk_layout), r.ready_cached, img ? int(img->format) : int(VK_FORMAT_UNDEFINED),
+            img ? img->nvn_format : 0, img ? img->width : 0, img ? img->height : 0, r.view.format,
+            r.view.swizzle, r.object ? r.object->swizzle[0] : 0, r.object ? r.object->swizzle[1] : 0,
+            r.object ? r.object->swizzle[2] : 0, r.object ? r.object->swizzle[3] : 0,
+            s.min_filter, s.mag_filter, s.wrap[0], s.wrap[1], s.wrap[2], s.compare_mode, s.compare_func,
+            s.lod_min, s.lod_max, s.lod_bias, s.max_anisotropy);
+    }
+    auto log_uniforms = [&](const ShaderInfo* shader) {
+        if (!shader) return;
+        const int st = shader->stage == ShaderStage::Fragment ? 1 : 0;
+        for (const DescriptorBinding& b : shader->refl.bindings) {
+            if (b.set != 0 || b.type != DescriptorType::UniformBuffer) continue;
+            const uint8_t* data = nullptr;
+            uint64_t size = 0, address = 0;
+            if (b.nvn.source == NvnSource::ConstantData) {
+                data = shader->constants.data();
+                size = shader->constants.size();
+            } else if (b.nvn.source == NvnSource::UniformBlock && b.nvn.index >= 0 && b.nvn.index < 18) {
+                const Range& range = g_state.uniforms[st][b.nvn.index];
+                address = range.address;
+                size = range.size;
+                data = range.address ? guest_bytes(range.address) : nullptr;
+            }
+            uint64_t hash = 1469598103934665603ull;
+            char prefix[33]{};
+            const size_t bytes = data ? size_t(std::min<uint64_t>(size, 65536)) : 0;
+            for (size_t n = 0; n < bytes; ++n) hash = (hash ^ data[n]) * 1099511628211ull;
+            for (size_t n = 0; n < std::min<size_t>(16, bytes); ++n)
+                std::snprintf(prefix + n * 2, sizeof(prefix) - n * 2, "%02x", data[n]);
+            log("attachment probe: consumer-uniform draw=%llu pass=%llu stage=%s shader=%s set=%u binding=%u NVNsource=%s index=%d address=%llx size=%llu data=%s bytesHashed=%zu hash=%016llx first16=%s",
+                (unsigned long long)draw, (unsigned long long)g_pass_serial, stage_name(shader->stage),
+                shader->hash.c_str(), b.set, b.binding, source_name(b.nvn.source), b.nvn.index,
+                (unsigned long long)address, (unsigned long long)size, data ? "present" : "unavailable",
+                bytes, (unsigned long long)hash, prefix);
+        }
+    };
+    log_uniforms(vs);
+    if (fs != vs) log_uniforms(fs);
+}
+
+
 void probe_log_selected_draw(const Targets& t, const ShaderInfo* vs, const ShaderInfo* fs) {
     g_probe_count = std::min<uint32_t>(t.color_count, 8);
     g_probe_active = true;
@@ -1204,13 +1317,15 @@ void probe_log_selected_draw(const Targets& t, const ShaderInfo* vs, const Shade
         GpuImage* img = g_pass_images[k];
         const uint32_t level = img && img->levels ? std::min<uint32_t>(t.views.level[k], img->levels - 1) : 0;
         g_probe_targets[k] = {t.colors[k], img, img ? img->format : VK_FORMAT_UNDEFINED,
-                              level, t.views.layer[k], false, false};
+                              level, t.views.layer[k], false, false, false};
         const BlendTarget& b = blend[k];
         const VkColorBlendEquationEXT eq = vk_blend_equation(b, ((s_cached_ufloat_colors >> k) & 1) && !ufloat_raw());
         const bool clear = g_pass_color_load[k] == VK_ATTACHMENT_LOAD_OP_CLEAR;
         const VkClearColorValue& cv = g_pass_color_clear[k];
-        log("attachment probe: MRT%u texture %llx image %p vkfmt %d viewfmt %d dims %ux%u mip %u layer %u layout %d->GENERAL load %d store %d clear %u %.6g,%.6g,%.6g,%.6g writeMask 0x%x blend %u factors %u,%u,%u,%u ops %u,%u vkEq %d,%d factors %d,%d,%d,%d",
-            k, (unsigned long long)t.colors[k], (void*)img, img ? int(img->format) : int(VK_FORMAT_UNDEFINED),
+        Texture* tx = t.colors[k] ? get<Texture>(t.colors[k]) : nullptr;
+        log("attachment probe: MRT%u texture %llx NVNFormat %x image %p imageNVNFormat %x vkfmt %d viewfmt %d dims %ux%u mip %u layer %u layout %d->GENERAL load %d store %d clear %u %.6g,%.6g,%.6g,%.6g writeMask 0x%x blend %u factors %u,%u,%u,%u ops %u,%u vkEq %d,%d factors %d,%d,%d,%d",
+            k, (unsigned long long)t.colors[k], tx ? tx->format : 0, (void*)img, img ? img->nvn_format : 0,
+            img ? int(img->format) : int(VK_FORMAT_UNDEFINED),
             img ? int(view_format(*img, t.views.format[k])) : int(VK_FORMAT_UNDEFINED),
             img ? std::max(1u, img->width >> level) : 0, img ? std::max(1u, img->height >> level) : 0, level,
             t.views.layer[k],
@@ -2202,20 +2317,38 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 if (!p.consumed && p.image == r.gpu_image) {
                     p.consumed = true;
                     first |= 1u << k;
-                    log("attachment probe: first consumer sourceMRT%u draw %llu pass %llu shaderVS %s shaderFS %s sampled texture %llx image %p view %p sampler %p layout %d ready %u",
+                    log("attachment probe: first sample of sourceMRT%u image draw %llu pass %llu shaderVS %s shaderFS %s sampled texture %llx image %p view %p sampler %p layout %d ready %u producerValueOverwritten=%u",
                         k, (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial, vs ? vs->hash.c_str() : "-",
                         fs ? fs->hash.c_str() : "-", (unsigned long long)r.texture, (void*)r.gpu_image,
-                        (void*)r.vk_view, (void*)r.vk_sampler, int(r.vk_layout), r.ready_cached);
+                        (void*)r.vk_view, (void*)r.vk_sampler, int(r.vk_layout), r.ready_cached, p.overwritten);
                 }
             }
         }
         if (first) {
+            probe_log_consumer_state(g_stats.done, first, t, vs, fs);
             g_probe_consumer_outputs |= first;
             g_probe_consumer_sources |= first;
             for (uint32_t k = 0; k < g_probe_count; ++k) if (first & (1u << k)) {
                 g_probe_first_consumer_draw[k] = g_stats.done;
                 g_probe_first_consumer_vs[k] = vs ? vs->hash : "-";
                 g_probe_first_consumer_fs[k] = fs ? fs->hash : "-";
+            }
+        }
+    }
+    if (g_probe_active && g_stats.done > g_probe_draw) {
+        for (uint32_t output = 0; output < t.color_count && output < 8; ++output) {
+            GpuImage* written = g_pass_images[output];
+            if (!written) continue;
+            for (uint32_t source = 0; source < g_probe_count; ++source) {
+                AttachmentProbeTarget& p = g_probe_targets[source];
+                if (!p.consumed && !p.overwritten && p.image == written) {
+                    p.overwritten = true;
+                    p.overwrite_draw = g_stats.done, p.overwrite_pass = g_pass_serial, p.overwrite_target = output;
+                    log("attachment probe: producer source MRT%u value overwritten by draw %llu pass %llu outputTarget %u texture %llx VS %s FS %s before any sample of producer contents",
+                        source, (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial, output,
+                        (unsigned long long)t.colors[output], vs ? vs->hash.c_str() : "-",
+                        fs ? fs->hash.c_str() : "-");
+                }
             }
         }
     }
@@ -2255,8 +2388,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
 
 void attachment_probe_present(VkCommandBuffer cb, GpuImage* src, uint64_t texture) {
     if (!g_probe_active || g_probe_present_captured || !src || src->layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
-    debug_probe_snapshot(cb, *src, g_probe_draw, g_pass_serial, "pre-present-source", texture, src->format,
-                         0, 0, UINT32_MAX, UINT32_MAX, nullptr, nullptr);
+    debug_probe_snapshot(cb, *src, g_probe_draw, g_pass_serial, g_frame.load(std::memory_order_relaxed),
+                         "pre-present-source", texture, src->format, 0, 0, UINT32_MAX, UINT32_MAX);
     g_probe_present_captured = true;
 }
 

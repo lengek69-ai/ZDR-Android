@@ -452,7 +452,7 @@ struct Snap {
     uint32_t source_format = 0, level = 0, layer = 0;
     uint32_t source_w = 0, source_h = 0;
     uint32_t source_x = 0, source_y = 0;
-    uint64_t pass = 0;
+    uint64_t pass = 0, frame = 0;
     uint32_t source_mrt = UINT32_MAX, output_target = UINT32_MAX;
 };
 std::vector<Snap> g_snaps;
@@ -539,10 +539,10 @@ void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw) {
 
 // Targeted attachment probe. Like NX_SNAP_DRAWS, this records a blit/copy in the active submit and
 // consumes it only after that submit's fence; it never waits or maps memory during rendering.
-void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint64_t pass,
+void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint64_t pass, uint64_t frame,
                           const char* stage, uint64_t texture, VkFormat format,
                           uint32_t level, uint32_t layer, uint32_t source_mrt,
-                          uint32_t output_target, const char*, const char*) {
+                          uint32_t output_target) {
     if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_COLOR_BIT) || level >= img.levels || layer >= img.layers) return;
     VkFormatProperties src_props{}, dst_props{};
     p_vkGetPhysicalDeviceFormatProperties(vk_physical(), img.format, &src_props);
@@ -577,7 +577,7 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint
     const uint32_t x = region.set ? std::min(region.x, mip_w - w) : (mip_w - w) / 2;
     const uint32_t y = region.set ? std::min(region.y, mip_h - h) : (mip_h - h) / 2;
     Snap snap;
-    snap.w = w, snap.h = h, snap.draw = draw, snap.pass = pass, snap.probe = true;
+    snap.w = w, snap.h = h, snap.draw = draw, snap.pass = pass, snap.frame = frame, snap.probe = true;
     snap.texture = texture, snap.source_format = uint32_t(format), snap.level = level, snap.layer = layer;
     snap.source_mrt = source_mrt, snap.output_target = output_target;
     snap.source_w = mip_w, snap.source_h = mip_h;
@@ -675,9 +675,10 @@ void debug_snapshots_write() {  // after the submit's fence
                 nonzero += nz;
             }
             const uint64_t center = (uint64_t(snap.h / 2) * snap.w + snap.w / 2) * 4;
-            log("attachment probe: %s draw %llu tex %llx vkfmt %u source %ux%u mip %u layer %u region %ux%u at %u,%u RGBA8 min %u,%u,%u,%u max %u,%u,%u,%u nonzero %llu/%llu sample %u,%u,%u,%u hash %016llx",
-                snap.stage, (unsigned long long)snap.draw, (unsigned long long)snap.texture, snap.source_format,
-                snap.source_w, snap.source_h, snap.level, snap.layer, snap.w, snap.h, snap.source_x, snap.source_y,
+            log("attachment probe: stage=%s producerDraw=%llu capturePass=%llu frame=%llu texture=%llx vkfmt=%u source=%ux%u mip=%u layer=%u region=%u,%u %ux%u RGBA8 min %u,%u,%u,%u max %u,%u,%u,%u nonzero %llu/%llu sample %u,%u,%u,%u hash %016llx",
+                snap.stage, (unsigned long long)snap.draw, (unsigned long long)snap.pass,
+                (unsigned long long)snap.frame, (unsigned long long)snap.texture, snap.source_format,
+                snap.source_w, snap.source_h, snap.level, snap.layer, snap.source_x, snap.source_y, snap.w, snap.h,
                 lo[0], lo[1], lo[2], lo[3],
                 hi[0], hi[1], hi[2], hi[3],
                 (unsigned long long)nonzero, (unsigned long long)pixels, rgba[center], rgba[center + 1],
@@ -686,20 +687,22 @@ void debug_snapshots_write() {  // after the submit's fence
             plat::make_dirs(dir);
             char path[1024];
             if (snap.source_mrt == UINT32_MAX)
-                std::snprintf(path, sizeof path, "%s/probe_d%llu_p%llu_mrtNA_out%u_t%llx_%s.ppm", dir.c_str(),
+                std::snprintf(path, sizeof path, "%s/probe_f%llu_d%llu_p%llu_mrtNA_out%u_t%llx_%s.ppm", dir.c_str(),
+                    (unsigned long long)snap.frame,
                     (unsigned long long)snap.draw, (unsigned long long)snap.pass,
                     snap.output_target, (unsigned long long)snap.texture, snap.stage);
             else
-                std::snprintf(path, sizeof path, "%s/probe_d%llu_p%llu_mrt%u_out%u_t%llx_%s.ppm", dir.c_str(),
+                std::snprintf(path, sizeof path, "%s/probe_f%llu_d%llu_p%llu_mrt%u_out%u_t%llx_%s.ppm", dir.c_str(),
+                    (unsigned long long)snap.frame,
                     (unsigned long long)snap.draw, (unsigned long long)snap.pass, snap.source_mrt,
                     snap.output_target, (unsigned long long)snap.texture, snap.stage);
             if (FILE* f = plat::fopen_utf8(path, "wb")) {
                 std::fprintf(f, "P6\n%u %u\n255\n", snap.w, snap.h);
                 for (uint64_t i = 0; i < pixels; ++i) std::fwrite(rgba + i * 4, 1, 3, f);
                 std::fclose(f);
-            }
-            log("attachment probe: metadata producerDraw=%llu capturePass=%llu sourceMRT=%s%u outputTarget=%s%u texture=%llx source=%ux%u vkfmt=%u mip=%u layer=%u region=%u,%u %ux%u image=%s",
-                (unsigned long long)snap.draw, (unsigned long long)snap.pass,
+            } else log("attachment probe: failed to open PPM %s", path);
+            log("attachment probe: metadata producerDraw=%llu capturePass=%llu frame=%llu sourceMRT=%s%u outputTarget=%s%u texture=%llx source=%ux%u vkfmt=%u mip=%u layer=%u region=%u,%u %ux%u image=%s",
+                (unsigned long long)snap.draw, (unsigned long long)snap.pass, (unsigned long long)snap.frame,
                 snap.source_mrt == UINT32_MAX ? "NA/" : "", snap.source_mrt,
                 snap.output_target == UINT32_MAX ? "NA/" : "", snap.output_target,
                 (unsigned long long)snap.texture, snap.source_w, snap.source_h, snap.source_format,
@@ -709,11 +712,13 @@ void debug_snapshots_write() {  // after the submit's fence
                 const uint32_t* words = static_cast<const uint32_t*>(p);
                 char rawpath[1024];
                 if (snap.source_mrt == UINT32_MAX)
-                    std::snprintf(rawpath, sizeof rawpath, "%s/probe_d%llu_p%llu_mrtNA_out%u_t%llx_%s.raw", dir.c_str(),
+                    std::snprintf(rawpath, sizeof rawpath, "%s/probe_f%llu_d%llu_p%llu_mrtNA_out%u_t%llx_%s.raw", dir.c_str(),
+                        (unsigned long long)snap.frame,
                         (unsigned long long)snap.draw, (unsigned long long)snap.pass,
                         snap.output_target, (unsigned long long)snap.texture, snap.stage);
                 else
-                    std::snprintf(rawpath, sizeof rawpath, "%s/probe_d%llu_p%llu_mrt%u_out%u_t%llx_%s.raw", dir.c_str(),
+                    std::snprintf(rawpath, sizeof rawpath, "%s/probe_f%llu_d%llu_p%llu_mrt%u_out%u_t%llx_%s.raw", dir.c_str(),
+                        (unsigned long long)snap.frame,
                         (unsigned long long)snap.draw, (unsigned long long)snap.pass, snap.source_mrt,
                         snap.output_target, (unsigned long long)snap.texture, snap.stage);
                 if (FILE* f = plat::fopen_utf8(rawpath, "wb")) {
@@ -721,7 +726,7 @@ void debug_snapshots_write() {  // after the submit's fence
                     std::fwrite(header, sizeof(uint32_t), 3, f);
                     std::fwrite(words, sizeof(uint32_t), size_t(pixels), f);
                     std::fclose(f);
-                }
+                } else log("attachment probe: failed to open RAW %s", rawpath);
                 if (snap.source_format == VK_FORMAT_R32_SFLOAT) {
                     const float* values = static_cast<const float*>(p);
                     double sum = 0; float mn = INFINITY, mx = -INFINITY; uint64_t finite = 0, nan = 0, inf = 0;
