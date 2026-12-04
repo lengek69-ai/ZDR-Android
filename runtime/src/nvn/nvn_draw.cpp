@@ -97,6 +97,7 @@ GpuImage* g_pass_images[9];  // their images (8: depth), resolved once per pass 
 VkImageLayout g_pass_layout_before[9]{};
 VkAttachmentLoadOp g_pass_color_load[8]{};
 VkAttachmentStoreOp g_pass_color_store[8]{};
+VkClearColorValue g_pass_color_clear[8]{};
 VkAttachmentLoadOp g_pass_depth_load{};
 VkAttachmentStoreOp g_pass_depth_store{};
 VkAttachmentLoadOp g_pass_stencil_load{};
@@ -114,7 +115,7 @@ uint64_t g_probe_draw = 0;
 bool g_probe_active = false;
 bool g_probe_present_captured = false;
 
-bool probe_draw_wanted(uint64_t draw) {
+bool probe_draw_wanted(uint64_t draw, const Targets& t, const ShaderInfo* vs, const ShaderInfo* fs) {
     static const std::vector<uint64_t> draws = [] {
         std::vector<uint64_t> v;
         const char* e = std::getenv("NX_TRACE_ATTACHMENTS");
@@ -127,7 +128,24 @@ bool probe_draw_wanted(uint64_t draw) {
         }
         return v;
     }();
-    return std::find(draws.begin(), draws.end(), draw) != draws.end();
+    if (std::find(draws.begin(), draws.end(), draw) != draws.end()) return true;
+    struct ShaderSelector { std::string vs, fs; };
+    static const ShaderSelector shader = [] {
+        ShaderSelector s;
+        const char* e = std::getenv("NX_TRACE_ATTACHMENT_SHADERS");
+        if (!e) return s;
+        const char* comma = std::strchr(e, ',');
+        if (!comma || comma == e || !comma[1]) return s;
+        s.vs.assign(e, comma), s.fs.assign(comma + 1);
+        return s;
+    }();
+    static bool shader_selected = false;
+    if (!shader_selected && !shader.vs.empty() && t.color_count == 6 && vs && fs &&
+        vs->hash == shader.vs && fs->hash == shader.fs) {
+        shader_selected = true;
+        return true;
+    }
+    return false;
 }
 
 bool probe_immediate() {
@@ -485,8 +503,6 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t, bool allow_crop = fal
         colors[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         colors[k].loadOp = fresh >> k & 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         colors[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        g_pass_color_load[k] = colors[k].loadOp;
-        g_pass_color_store[k] = colors[k].storeOp;
         extent = {std::min(extent.width, std::max(1u, img->width >> level)),
                   std::min(extent.height, std::max(1u, img->height >> level))};
     }
@@ -567,6 +583,11 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t, bool allow_crop = fal
             if (colors[k].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) colors[k].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         if (depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) depth.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         if (stencil.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) stencil.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    }
+    for (uint32_t k = 0; k < t.color_count && k < 8; ++k) {
+        g_pass_color_load[k] = colors[k].loadOp;
+        g_pass_color_store[k] = colors[k].storeOp;
+        g_pass_color_clear[k] = colors[k].clearValue.color;
     }
     if (gpu_profile_on() && std::getenv("NX_PROFILE_TARGETS")) {  // the targets' formats and load operations (L load, C clear, - don't care)
         auto op = [](VkAttachmentLoadOp o) { return o == VK_ATTACHMENT_LOAD_OP_LOAD ? 'L' : o == VK_ATTACHMENT_LOAD_OP_CLEAR ? 'C' : '-'; };
@@ -1173,12 +1194,15 @@ void probe_log_selected_draw(const Targets& t, const ShaderInfo* vs, const Shade
                               level, t.views.layer[k], false, false};
         const BlendTarget& b = blend[k];
         const VkColorBlendEquationEXT eq = vk_blend_equation(b, ((s_cached_ufloat_colors >> k) & 1) && !ufloat_raw());
-        log("attachment probe: MRT%u texture %llx image %p vkfmt %d viewfmt %d dims %ux%u mip %u layer %u layout %d->GENERAL load %d store %d writeMask 0x%x blend %u factors %u,%u,%u,%u ops %u,%u vkEq %d,%d factors %d,%d,%d,%d",
+        const bool clear = g_pass_color_load[k] == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        const VkClearColorValue& cv = g_pass_color_clear[k];
+        log("attachment probe: MRT%u texture %llx image %p vkfmt %d viewfmt %d dims %ux%u mip %u layer %u layout %d->GENERAL load %d store %d clear %u %.6g,%.6g,%.6g,%.6g writeMask 0x%x blend %u factors %u,%u,%u,%u ops %u,%u vkEq %d,%d factors %d,%d,%d,%d",
             k, (unsigned long long)t.colors[k], (void*)img, img ? int(img->format) : int(VK_FORMAT_UNDEFINED),
             img ? int(view_format(*img, t.views.format[k])) : int(VK_FORMAT_UNDEFINED),
             img ? std::max(1u, img->width >> level) : 0, img ? std::max(1u, img->height >> level) : 0, level,
             t.views.layer[k],
-            int(g_pass_layout_before[k]), int(g_pass_color_load[k]), int(g_pass_color_store[k]), mask.mask[k] & 0xF,
+            int(g_pass_layout_before[k]), int(g_pass_color_load[k]), int(g_pass_color_store[k]), unsigned(clear),
+            cv.float32[0], cv.float32[1], cv.float32[2], cv.float32[3], mask.mask[k] & 0xF,
             g_state.color.blend_enable[k], b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.eq_rgb, b.eq_a,
             int(eq.colorBlendOp), int(eq.alphaBlendOp), int(eq.srcColorBlendFactor), int(eq.dstColorBlendFactor),
             int(eq.srcAlphaBlendFactor), int(eq.dstAlphaBlendFactor));
@@ -2147,7 +2171,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         if (q) zero_draws_end(cb);
     }
     g_stats.done++;
-    if (probe_draw_wanted(g_stats.done)) {
+    if (probe_draw_wanted(g_stats.done, t, vs, fs)) {
         g_probe_draw = g_stats.done;
         g_probe_consumer_outputs = 0;
         probe_log_selected_draw(t, vs, fs);
