@@ -193,6 +193,7 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
     transition(cb, *dst, dly);
     if (same) general_barrier(cb, *src);
     bool mirror = info.flags & (4 | 8 | 16);
+    bool used_blit = false;
     if (src->format == dst->format && sw == dw && sh == dh && !mirror && ss.layerCount == ds.layerCount) {
         VkImageCopy r{};
         r.srcSubresource = ss, r.dstSubresource = ds;
@@ -201,6 +202,7 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
         r.extent = {uint32_t(sw), uint32_t(sh), s3d ? uint32_t(std::max(info.src[5], 1)) : 1u};
         p_vkCmdCopyImage(cb, src->image, sly, dst->image, dly, 1, &r);
     } else if (!compressed(src->format) && !compressed(dst->format) && src->aspect == dst->aspect) {
+        used_blit = true;
         VkImageBlit b{};
         b.srcSubresource = ss, b.dstSubresource = ds;
         ds.layerCount = ss.layerCount = std::min(ss.layerCount, ds.layerCount);
@@ -222,6 +224,8 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
     }
     if (same) general_barrier(cb, *dst);
     dst->rendered = true;  // GPU-written from now on
+    attachment_probe_copy(cb, src, dst, c.a[0], c.a[1], sl, ss.baseArrayLayer,
+                          dl, ds.baseArrayLayer, info.src, info.dst, used_blit);
 }
 
 void replay_buffer_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {

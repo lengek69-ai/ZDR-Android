@@ -2541,6 +2541,32 @@ void attachment_probe_present(VkCommandBuffer cb, GpuImage* src, uint64_t textur
     g_probe_present_captured = true;
 }
 
+void attachment_probe_copy(VkCommandBuffer cb, GpuImage* src, GpuImage* dst,
+                           uint64_t src_texture, uint64_t dst_texture,
+                           uint32_t src_level, uint32_t src_layer,
+                           uint32_t dst_level, uint32_t dst_layer,
+                           const int32_t* src_rect, const int32_t* dst_rect, bool blit) {
+    if (!g_probe_active || !src || !dst || src != g_probe_forward_image || g_probe_forward_stage >= 5) return;
+    const uint32_t stage = g_probe_forward_stage;
+    log("attachment probe: forward copy stage=%u kind=%s frame=%llu pass=%llu srcTexture=%llx srcImage=%p srcFormat=%x/%d srcLevel=%u srcLayer=%u srcRect=%d,%d %dx%d dstTexture=%llx dstImage=%p dstFormat=%x/%d dstLevel=%u dstLayer=%u dstRect=%d,%d %dx%d regionCapture=NX_TRACE_ATTACHMENT_REGION",
+        stage, blit ? "blit" : "copy", (unsigned long long)g_frame.load(std::memory_order_relaxed),
+        (unsigned long long)g_pass_serial, (unsigned long long)src_texture, (void*)src,
+        src->nvn_format, int(src->format), src_level, src_layer,
+        src_rect ? src_rect[0] : 0, src_rect ? src_rect[1] : 0,
+        src_rect ? src_rect[3] : 0, src_rect ? src_rect[4] : 0,
+        (unsigned long long)dst_texture, (void*)dst, dst->nvn_format, int(dst->format),
+        dst_level, dst_layer, dst_rect ? dst_rect[0] : 0, dst_rect ? dst_rect[1] : 0,
+        dst_rect ? dst_rect[3] : 0, dst_rect ? dst_rect[4] : 0);
+    char label[24];
+    std::snprintf(label, sizeof label, "copy%u", stage);
+    debug_probe_snapshot(cb, *dst, g_probe_draw, g_pass_serial,
+        g_frame.load(std::memory_order_relaxed), label, dst_texture, dst->format,
+        dst_level, dst_layer, UINT32_MAX, UINT32_MAX);
+    g_probe_forward_image = dst;
+    g_probe_forward_texture = dst_texture;
+    g_probe_forward_stage = stage + 1;
+}
+
 // A game that knows nobody reads its linear targets for a while pauses their copies (P5R: during films, whose
 // screen hides the 3D its culling serves; ~1.5 ms of the render thread per frame on the Adreno 610).
 void linear_write_back_pause(bool paused) { g_linear_paused.store(paused, std::memory_order_relaxed); }

@@ -437,6 +437,11 @@ void debug_probe_coverage_begin_submit(VkCommandBuffer cb);
 bool debug_probe_coverage_begin(VkCommandBuffer cb, uint64_t draw, uint64_t pass,
                                 const char* vs, const char* fs);
 void debug_probe_coverage_end(VkCommandBuffer cb);
+void attachment_probe_copy(VkCommandBuffer cb, GpuImage* src, GpuImage* dst,
+                           uint64_t src_texture, uint64_t dst_texture,
+                           uint32_t src_level, uint32_t src_layer,
+                           uint32_t dst_level, uint32_t dst_layer,
+                           const int32_t* src_rect, const int32_t* dst_rect, bool blit);
 void attachment_probe_present(VkCommandBuffer cb, GpuImage* src, uint64_t texture);
 extern uint32_t g_snap_layer, g_snap_level;  // the layer and level debug_snapshot reads (default 0)
 void debug_snapshots_write();  // nvn_pipeline.cpp: before an image is freed
