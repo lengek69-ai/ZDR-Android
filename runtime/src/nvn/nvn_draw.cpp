@@ -107,9 +107,14 @@ struct AttachmentProbeTarget {
     GpuImage* image = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t level = 0, layer = 0;
-    bool captured = false, consumed = false, overwritten = false;
+    bool captured = false, consumed = false, interacted = false;
     uint64_t overwrite_draw = 0, overwrite_pass = 0;
     uint32_t overwrite_target = UINT32_MAX;
+    uint64_t first_writer_draw = 0, first_writer_pass = 0, last_writer_draw = 0, last_writer_pass = 0;
+    uint32_t last_writer_target = UINT32_MAX;
+    uint64_t last_writer_frame = 0;
+    bool last_writer_shader_exports = false;
+    std::string last_writer_vs, last_writer_fs;
 };
 AttachmentProbeTarget g_probe_targets[8]{};
 uint32_t g_probe_count = 0, g_probe_consumer_outputs = 0;
@@ -117,6 +122,16 @@ uint64_t g_probe_draw = 0;
 uint32_t g_probe_consumer_sources = 0;
 uint64_t g_probe_first_consumer_draw[8]{};
 std::string g_probe_first_consumer_vs[8], g_probe_first_consumer_fs[8];
+GpuImage* g_probe_forward_image = nullptr;
+uint64_t g_probe_forward_texture = 0;
+uint32_t g_probe_forward_stage = 0;
+struct ProbeForwardCapture {
+    bool pending = false;
+    GpuImage* image = nullptr;
+    uint64_t texture = 0, draw = 0, pass = 0, frame = 0;
+    uint32_t output = UINT32_MAX, stage = 0;
+    std::string vs, fs;
+} g_probe_forward_capture;
 bool g_probe_active = false;
 bool g_probe_present_captured = false;
 
@@ -173,6 +188,21 @@ void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
                                  label, p.texture, p.format, p.level, p.layer, k, k);
             p.captured = true;
         }
+        // A source is sampled only after its final naturally ended writer pass. Keep a bounded
+        // snapshot for each pass that contains a candidate writer; never split a pass to do it.
+        if (!p.consumed && present && p.last_writer_pass == g_pass_serial && p.last_writer_draw) {
+            char label[24];
+            std::snprintf(label, sizeof label, "lastw_m%u", k);
+            log("attachment probe: final-boundary sourceMRT%u image=%p texture=%llx firstWriter=%llu/%llu lastWriter draw=%llu pass=%llu target=%u frame=%llu shaderExport=%u VS=%s FS=%s; snapshot after natural pass end",
+                k, (void*)p.image, (unsigned long long)p.texture,
+                (unsigned long long)p.first_writer_draw, (unsigned long long)p.first_writer_pass,
+                (unsigned long long)p.last_writer_draw, (unsigned long long)p.last_writer_pass,
+                p.last_writer_target, (unsigned long long)p.last_writer_frame, p.last_writer_shader_exports,
+                p.last_writer_vs.c_str(), p.last_writer_fs.c_str());
+            debug_probe_snapshot(cb, *p.image, p.last_writer_draw, p.last_writer_pass,
+                                 p.last_writer_frame, label, p.texture, p.format,
+                                 p.level, p.layer, k, p.last_writer_target);
+        }
     }
     if (g_probe_consumer_outputs) {
         for (uint32_t k = 0; k < g_pass.color_count; ++k) {
@@ -183,11 +213,11 @@ void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
             for (uint32_t source = 0; source < g_probe_count; ++source) if (g_probe_consumer_sources & (1u << source)) {
                 const AttachmentProbeTarget& source_target = g_probe_targets[source];
                 int n = std::snprintf(details + used, sizeof(details) - used,
-                    "%sMRT%u draw=%llu VS=%s FS=%s overwritten=%u@%llu/%llu/out%u",
+                    "%sMRT%u draw=%llu VS=%s FS=%s interacted=%u@%llu/%llu/out%u",
                     used ? "; " : "", source,
                     (unsigned long long)g_probe_first_consumer_draw[source],
                     g_probe_first_consumer_vs[source].c_str(), g_probe_first_consumer_fs[source].c_str(),
-                    source_target.overwritten, (unsigned long long)source_target.overwrite_draw,
+                    source_target.interacted, (unsigned long long)source_target.overwrite_draw,
                     (unsigned long long)source_target.overwrite_pass, source_target.overwrite_target);
                 if (n > 0) used = std::min(sizeof(details) - 1, used + size_t(n));
             }
@@ -202,6 +232,31 @@ void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
         }
         g_probe_consumer_outputs = 0;
         g_probe_consumer_sources = 0;
+    }
+    if (g_probe_forward_capture.pending) {
+        ProbeForwardCapture& f = g_probe_forward_capture;
+        bool attached = false;
+        for (uint32_t k = 0; k < g_pass.color_count; ++k) {
+            if (f.image && g_pass_images[k] == f.image) {
+                log("attachment probe: forward stage=%u sampledByDraw=%llu pass=%llu VS=%s FS=%s outputTarget=%u texture=%llx captured at natural pass end %llu; chained from %llx",
+                    f.stage, (unsigned long long)f.draw, (unsigned long long)f.pass,
+                    f.vs.c_str(), f.fs.c_str(), k, (unsigned long long)f.texture,
+                    (unsigned long long)g_pass_serial, (unsigned long long)g_probe_forward_texture);
+                char label[24];
+                std::snprintf(label, sizeof label, "fwd%u", f.stage);
+                debug_probe_snapshot(cb, *f.image, f.draw, g_pass_serial,
+                    f.frame, label, f.texture, f.image->format,
+                    g_pass.views.level[k], g_pass.views.layer[k], UINT32_MAX, k);
+                g_probe_forward_image = f.image;
+                g_probe_forward_texture = f.texture;
+                g_probe_forward_stage = f.stage + 1;
+                attached = true;
+                break;
+            }
+        }
+        if (!attached) log("attachment probe: forward output draw=%llu texture=%llx was not attached at natural pass end %llu; chain stopped",
+            (unsigned long long)f.draw, (unsigned long long)f.texture, (unsigned long long)g_pass_serial);
+        f = ProbeForwardCapture{};
     }
 }
 uint32_t g_pass_written = 0;  // targets the open pass's draws wrote: bit c colour c, bit 8 depth
@@ -1318,6 +1373,15 @@ void probe_log_selected_draw(const Targets& t, const ShaderInfo* vs, const Shade
         const uint32_t level = img && img->levels ? std::min<uint32_t>(t.views.level[k], img->levels - 1) : 0;
         g_probe_targets[k] = {t.colors[k], img, img ? img->format : VK_FORMAT_UNDEFINED,
                               level, t.views.layer[k], false, false, false};
+        AttachmentProbeTarget& lineage = g_probe_targets[k];
+        lineage.first_writer_draw = lineage.last_writer_draw = g_stats.done;
+        lineage.first_writer_pass = lineage.last_writer_pass = g_pass_serial;
+        lineage.last_writer_target = k;
+        lineage.last_writer_frame = g_frame.load(std::memory_order_relaxed);
+        lineage.last_writer_shader_exports = fs && std::any_of(fs->refl.fragment_outputs.begin(),
+            fs->refl.fragment_outputs.end(), [k](const ShaderIo& io) { return io.location == k; });
+        lineage.last_writer_vs = vs ? vs->hash : "-";
+        lineage.last_writer_fs = fs ? fs->hash : "-";
         const BlendTarget& b = blend[k];
         const VkColorBlendEquationEXT eq = vk_blend_equation(b, ((s_cached_ufloat_colors >> k) & 1) && !ufloat_raw());
         const bool clear = g_pass_color_load[k] == VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -2310,17 +2374,32 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         }
     } else if (g_probe_active && g_stats.done > g_probe_draw) {
         uint32_t first = 0;
+        bool forward_sample = false;
         for (const ResolvedTexture& r : g_textures.active_resolved()) {
             if (!r.gpu_image || !r.texture) continue;
+            if (g_probe_forward_image && r.gpu_image == g_probe_forward_image &&
+                g_probe_forward_stage < 5 && !g_probe_forward_capture.pending) {
+                forward_sample = true;
+                log("attachment probe: forward input stage=%u draw=%llu pass=%llu sampled texture=%llx image=%p view=%p sampler=%p layout=%d ready=%u",
+                    g_probe_forward_stage, (unsigned long long)g_stats.done,
+                    (unsigned long long)g_pass_serial, (unsigned long long)r.texture,
+                    (void*)r.gpu_image, (void*)r.vk_view, (void*)r.vk_sampler,
+                    int(r.vk_layout), r.ready_cached);
+            }
             for (uint32_t k = 0; k < g_probe_count; ++k) {
                 AttachmentProbeTarget& p = g_probe_targets[k];
                 if (!p.consumed && p.image == r.gpu_image) {
                     p.consumed = true;
                     first |= 1u << k;
-                    log("attachment probe: first sample of sourceMRT%u image draw %llu pass %llu shaderVS %s shaderFS %s sampled texture %llx image %p view %p sampler %p layout %d ready %u producerValueOverwritten=%u",
-                        k, (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial, vs ? vs->hash.c_str() : "-",
-                        fs ? fs->hash.c_str() : "-", (unsigned long long)r.texture, (void*)r.gpu_image,
-                        (void*)r.vk_view, (void*)r.vk_sampler, int(r.vk_layout), r.ready_cached, p.overwritten);
+                    log("attachment probe: first sample sourceMRT%u draw=%llu pass=%llu frame=%llu VS=%s FS=%s sampled texture=%llx image=%p view=%p sampler=%p layout=%d ready=%u firstInteraction=%llu/%llu/out%u finalWriterCandidate=%llu/%llu/out%u exports=%u writerVS=%s writerFS=%s",
+                        k, (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial,
+                        (unsigned long long)g_frame.load(std::memory_order_relaxed),
+                        vs ? vs->hash.c_str() : "-", fs ? fs->hash.c_str() : "-",
+                        (unsigned long long)r.texture, (void*)r.gpu_image,
+                        (void*)r.vk_view, (void*)r.vk_sampler, int(r.vk_layout), r.ready_cached,
+                        (unsigned long long)p.overwrite_draw, (unsigned long long)p.overwrite_pass, p.overwrite_target,
+                        (unsigned long long)p.last_writer_draw, (unsigned long long)p.last_writer_pass,
+                        p.last_writer_target, p.last_writer_shader_exports, p.last_writer_vs.c_str(), p.last_writer_fs.c_str());
                 }
             }
         }
@@ -2333,6 +2412,32 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 g_probe_first_consumer_vs[k] = vs ? vs->hash : "-";
                 g_probe_first_consumer_fs[k] = fs ? fs->hash : "-";
             }
+            // Pass 5369's output is the first link in the bounded downstream chain.
+            if ((first & (1u << 4)) && t.color_count && t.colors[0]) {
+                g_probe_forward_image = image_of(t.colors[0]);
+                g_probe_forward_texture = t.colors[0];
+                g_probe_forward_stage = 1;
+                log("attachment probe: forward chain starts after MRT4 consumer draw=%llu output texture=%llx image=%p",
+                    (unsigned long long)g_stats.done, (unsigned long long)t.colors[0],
+                    (void*)g_probe_forward_image);
+            }
+        }
+        if (forward_sample && t.color_count && t.colors[0]) {
+            GpuImage* output = image_of(t.colors[0]);
+            if (output) {
+                probe_log_consumer_state(g_stats.done, 0, t, vs, fs);
+                ProbeForwardCapture& f = g_probe_forward_capture;
+                f.pending = true;
+                f.image = output;
+                f.texture = t.colors[0];
+                f.draw = g_stats.done;
+                f.pass = g_pass_serial;
+                f.frame = g_frame.load(std::memory_order_relaxed);
+                f.output = 0;
+                f.stage = g_probe_forward_stage;
+                f.vs = vs ? vs->hash : "-";
+                f.fs = fs ? fs->hash : "-";
+            }
         }
     }
     if (g_probe_active && g_stats.done > g_probe_draw) {
@@ -2341,13 +2446,41 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             if (!written) continue;
             for (uint32_t source = 0; source < g_probe_count; ++source) {
                 AttachmentProbeTarget& p = g_probe_targets[source];
-                if (!p.consumed && !p.overwritten && p.image == written) {
-                    p.overwritten = true;
-                    p.overwrite_draw = g_stats.done, p.overwrite_pass = g_pass_serial, p.overwrite_target = output;
-                    log("attachment probe: producer source MRT%u value overwritten by draw %llu pass %llu outputTarget %u texture %llx VS %s FS %s before any sample of producer contents",
-                        source, (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial, output,
-                        (unsigned long long)t.colors[output], vs ? vs->hash.c_str() : "-",
-                        fs ? fs->hash.c_str() : "-");
+                if (!p.consumed && p.image == written) {
+                    const bool shader_exports = fs && std::any_of(fs->refl.fragment_outputs.begin(),
+                        fs->refl.fragment_outputs.end(), [output](const ShaderIo& io) { return io.location == output; });
+                    if (!p.interacted) {
+                        p.interacted = true;
+                        p.overwrite_draw = g_stats.done, p.overwrite_pass = g_pass_serial, p.overwrite_target = output;
+                    }
+                    p.last_writer_draw = g_stats.done, p.last_writer_pass = g_pass_serial;
+                    p.last_writer_target = output, p.last_writer_frame = g_frame.load(std::memory_order_relaxed);
+                    p.last_writer_shader_exports = shader_exports;
+                    p.last_writer_vs = vs ? vs->hash : "-", p.last_writer_fs = fs ? fs->hash : "-";
+                    log("attachment probe: sourceMRT%u image=%p texture=%llx target interaction draw=%llu pass=%llu outputTarget=%u shaderExportsLocation=%u VS=%s FS=%s; firstInteraction=%llu/%llu/out%u last interaction updated",
+                        source, (void*)p.image, (unsigned long long)t.colors[output],
+                        (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial, output,
+                        shader_exports, p.last_writer_vs.c_str(), p.last_writer_fs.c_str(),
+                        (unsigned long long)p.overwrite_draw, (unsigned long long)p.overwrite_pass, p.overwrite_target);
+                    if (shader_exports) {
+                        BlendTarget writer_blend[8]; ChannelMaskInfo writer_mask{}; DepthStencilInfo writer_depth{};
+                        effective_draw_state_overrides(t, g_textures.active_handles().empty(), writer_blend, writer_mask, writer_depth);
+                        Texture* writer_tx = t.colors[output] ? get<Texture>(t.colors[output]) : nullptr;
+                        const uint32_t level = written->levels ? std::min<uint32_t>(t.views.level[output], written->levels - 1) : 0;
+                        log("attachment probe: writer-target draw=%llu pass=%llu frame=%llu slot=%u texture=%llx image=%p NVNFormat=%x VkFormat=%d viewFormat=%d dims=%ux%u mip=%u layer=%u boundedRegion=NX_TRACE_ATTACHMENT_REGION load=%d store=%d writeMask=0x%x blend=%u factors=%u,%u,%u,%u ops=%u,%u",
+                            (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial,
+                            (unsigned long long)g_frame.load(std::memory_order_relaxed), output,
+                            (unsigned long long)t.colors[output], (void*)written,
+                            writer_tx ? writer_tx->format : 0, int(written->format),
+                            int(view_format(*written, t.views.format[output])),
+                            std::max(1u, written->width >> level), std::max(1u, written->height >> level),
+                            level, t.views.layer[output],
+                            int(g_pass_color_load[output]), int(g_pass_color_store[output]),
+                            writer_mask.mask[output] & 0xF, g_state.color.blend_enable[output],
+                            writer_blend[output].src_rgb, writer_blend[output].dst_rgb,
+                            writer_blend[output].src_a, writer_blend[output].dst_a,
+                            writer_blend[output].eq_rgb, writer_blend[output].eq_a);
+                    }
                 }
             }
         }
