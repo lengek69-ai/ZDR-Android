@@ -637,6 +637,8 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint
 
 void debug_probe_coverage_begin_submit(VkCommandBuffer cb) {
     g_probe_coverage_recorded = g_probe_coverage_ended = false;
+    static const bool on = std::getenv("NX_TRACE_ATTACHMENTS") || std::getenv("NX_TRACE_ATTACHMENT_SHADERS");
+    if (!on) return;
     if (!g_probe_coverage_pool) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_OCCLUSION;
