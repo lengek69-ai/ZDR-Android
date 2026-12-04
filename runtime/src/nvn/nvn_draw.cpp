@@ -112,10 +112,14 @@ struct AttachmentProbeTarget {
 AttachmentProbeTarget g_probe_targets[8]{};
 uint32_t g_probe_count = 0, g_probe_consumer_outputs = 0;
 uint64_t g_probe_draw = 0;
+uint32_t g_probe_consumer_sources = 0;
+uint64_t g_probe_first_consumer_draw[8]{};
+std::string g_probe_first_consumer_vs[8], g_probe_first_consumer_fs[8];
 bool g_probe_active = false;
 bool g_probe_present_captured = false;
 
 bool probe_draw_wanted(uint64_t draw, const Targets& t, const ShaderInfo* vs, const ShaderInfo* fs) {
+    if (g_probe_active) return false;  // bounded to one selected six-MRT draw per process
     static const std::vector<uint64_t> draws = [] {
         std::vector<uint64_t> v;
         const char* e = std::getenv("NX_TRACE_ATTACHMENTS");
@@ -128,7 +132,7 @@ bool probe_draw_wanted(uint64_t draw, const Targets& t, const ShaderInfo* vs, co
         }
         return v;
     }();
-    if (std::find(draws.begin(), draws.end(), draw) != draws.end()) return true;
+    if (t.color_count == 6 && std::find(draws.begin(), draws.end(), draw) != draws.end()) return true;
     struct ShaderSelector { std::string vs, fs; };
     static const ShaderSelector shader = [] {
         ShaderSelector s;
@@ -160,9 +164,10 @@ void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
         bool present = false;
         for (uint32_t j = 0; j < g_pass.color_count; ++j) present |= p.image && g_pass_images[j] == p.image;
         if (!p.captured && present) {
-            char label[24];
-            std::snprintf(label, sizeof label, "%s-MRT%u", stage, k);
-            debug_probe_snapshot(cb, *p.image, g_probe_draw, label, p.texture, p.format, p.level, p.layer);
+            char label[48];
+            std::snprintf(label, sizeof label, "%s", stage);
+            debug_probe_snapshot(cb, *p.image, g_probe_draw, g_pass_serial, label, p.texture, p.format,
+                                 p.level, p.layer, k, k, nullptr, nullptr);
             p.captured = true;
         }
     }
@@ -170,12 +175,20 @@ void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
         for (uint32_t k = 0; k < g_pass.color_count; ++k) {
             GpuImage* img = g_pass_images[k];
             if (!img || !g_pass.colors[k]) continue;
-            char label[24];
-            std::snprintf(label, sizeof label, "consumer-MRT%u", k);
-            debug_probe_snapshot(cb, *img, g_probe_draw, label, g_pass.colors[k], img->format,
-                                 g_pass.views.level[k], g_pass.views.layer[k]);
+            char label[512] = "consumer";
+            size_t used = std::strlen(label);
+            for (uint32_t source = 0; source < g_probe_count; ++source) if (g_probe_consumer_sources & (1u << source)) {
+                int n = std::snprintf(label + used, sizeof(label) - used, "_src%u_d%llu_vs%s_fs%s", source,
+                    (unsigned long long)g_probe_first_consumer_draw[source],
+                    g_probe_first_consumer_vs[source].c_str(), g_probe_first_consumer_fs[source].c_str());
+                if (n > 0) used = std::min(sizeof(label) - 1, used + size_t(n));
+            }
+            debug_probe_snapshot(cb, *img, g_probe_draw, g_pass_serial, label, g_pass.colors[k], img->format,
+                                 g_pass.views.level[k], g_pass.views.layer[k], UINT32_MAX, k,
+                                 nullptr, nullptr);
         }
         g_probe_consumer_outputs = 0;
+        g_probe_consumer_sources = 0;
     }
 }
 uint32_t g_pass_written = 0;  // targets the open pass's draws wrote: bit c colour c, bit 8 depth
@@ -2189,14 +2202,22 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 if (!p.consumed && p.image == r.gpu_image) {
                     p.consumed = true;
                     first |= 1u << k;
-                    log("attachment probe: first consumer MRT%u at draw %llu shaderVS %s shaderFS %s sampled texture %llx image %p view %p sampler %p layout %d ready %u",
-                        k, (unsigned long long)g_stats.done, vs ? vs->hash.c_str() : "-",
+                    log("attachment probe: first consumer sourceMRT%u draw %llu pass %llu shaderVS %s shaderFS %s sampled texture %llx image %p view %p sampler %p layout %d ready %u",
+                        k, (unsigned long long)g_stats.done, (unsigned long long)g_pass_serial, vs ? vs->hash.c_str() : "-",
                         fs ? fs->hash.c_str() : "-", (unsigned long long)r.texture, (void*)r.gpu_image,
                         (void*)r.vk_view, (void*)r.vk_sampler, int(r.vk_layout), r.ready_cached);
                 }
             }
         }
-        if (first) g_probe_consumer_outputs |= first;
+        if (first) {
+            g_probe_consumer_outputs |= first;
+            g_probe_consumer_sources |= first;
+            for (uint32_t k = 0; k < g_probe_count; ++k) if (first & (1u << k)) {
+                g_probe_first_consumer_draw[k] = g_stats.done;
+                g_probe_first_consumer_vs[k] = vs ? vs->hash : "-";
+                g_probe_first_consumer_fs[k] = fs ? fs->hash : "-";
+            }
+        }
     }
     if (g_pass_draws++ == 0 && (exp_render_pass() & 4)) pass_end_only(cb, 9);  // NX_EXP_RP split: one more store and load
     if (gpu_profile_on())
@@ -2234,7 +2255,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
 
 void attachment_probe_present(VkCommandBuffer cb, GpuImage* src, uint64_t texture) {
     if (!g_probe_active || g_probe_present_captured || !src || src->layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
-    debug_probe_snapshot(cb, *src, g_probe_draw, "pre-present-source", texture, src->format, 0, 0);
+    debug_probe_snapshot(cb, *src, g_probe_draw, g_pass_serial, "pre-present-source", texture, src->format,
+                         0, 0, UINT32_MAX, UINT32_MAX, nullptr, nullptr);
     g_probe_present_captured = true;
 }
 

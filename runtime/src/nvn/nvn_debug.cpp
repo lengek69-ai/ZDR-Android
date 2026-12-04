@@ -441,15 +441,19 @@ namespace {
 
 struct Snap {
     Scratch s;
+    VkBuffer native_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory native_memory = VK_NULL_HANDLE;
     uint32_t w = 0, h = 0;
     uint64_t draw = 0;
     uint32_t raw_format = 0;  // NX_SNAP_RAW: the texels as stored (4-byte formats), written as .raw
     bool probe = false;
-    char stage[24] = {};
+    char stage[512] = {};
     uint64_t texture = 0;
     uint32_t source_format = 0, level = 0, layer = 0;
     uint32_t source_w = 0, source_h = 0;
     uint32_t source_x = 0, source_y = 0;
+    uint64_t pass = 0;
+    uint32_t source_mrt = UINT32_MAX, output_target = UINT32_MAX;
 };
 std::vector<Snap> g_snaps;
 
@@ -535,8 +539,10 @@ void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw) {
 
 // Targeted attachment probe. Like NX_SNAP_DRAWS, this records a blit/copy in the active submit and
 // consumes it only after that submit's fence; it never waits or maps memory during rendering.
-void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const char* stage,
-                          uint64_t texture, VkFormat format, uint32_t level, uint32_t layer) {
+void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint64_t pass,
+                          const char* stage, uint64_t texture, VkFormat format,
+                          uint32_t level, uint32_t layer, uint32_t source_mrt,
+                          uint32_t output_target, const char*, const char*) {
     if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_COLOR_BIT) || level >= img.levels || layer >= img.layers) return;
     VkFormatProperties src_props{}, dst_props{};
     p_vkGetPhysicalDeviceFormatProperties(vk_physical(), img.format, &src_props);
@@ -571,8 +577,9 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, cons
     const uint32_t x = region.set ? std::min(region.x, mip_w - w) : (mip_w - w) / 2;
     const uint32_t y = region.set ? std::min(region.y, mip_h - h) : (mip_h - h) / 2;
     Snap snap;
-    snap.w = w, snap.h = h, snap.draw = draw, snap.probe = true;
+    snap.w = w, snap.h = h, snap.draw = draw, snap.pass = pass, snap.probe = true;
     snap.texture = texture, snap.source_format = uint32_t(format), snap.level = level, snap.layer = layer;
+    snap.source_mrt = source_mrt, snap.output_target = output_target;
     snap.source_w = mip_w, snap.source_h = mip_h;
     snap.source_x = x, snap.source_y = y;
     std::snprintf(snap.stage, sizeof snap.stage, "%s", stage ? stage : "capture");
@@ -596,6 +603,30 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, cons
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {w, h, 1};
     p_vkCmdCopyImageToBuffer(cb, snap.s.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.s.buffer, 1, &copy);
+    if (img.format == VK_FORMAT_R32_SFLOAT || img.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = uint64_t(w) * h * 4;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VkDevice d = vk_device();
+        if (p_vkCreateBuffer(d, &bi, nullptr, &snap.native_buffer) == VK_SUCCESS) {
+            VkMemoryRequirements req{};
+            p_vkGetBufferMemoryRequirements(d, snap.native_buffer, &req);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (p_vkAllocateMemory(d, &ai, nullptr, &snap.native_memory) == VK_SUCCESS) {
+                p_vkBindBufferMemory(d, snap.native_buffer, snap.native_memory, 0);
+                VkBufferImageCopy native{};
+                native.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
+                native.imageOffset = {int32_t(x), int32_t(y), 0};
+                native.imageExtent = {w, h, 1};
+                p_vkCmdCopyImageToBuffer(cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.native_buffer, 1, &native);
+            } else {
+                p_vkDestroyBuffer(d, snap.native_buffer, nullptr);
+                snap.native_buffer = VK_NULL_HANDLE;
+            }
+        }
+    }
     if (back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb, img, back);
     g_snaps.push_back(snap);
 }
@@ -651,10 +682,82 @@ void debug_snapshots_write() {  // after the submit's fence
                 hi[0], hi[1], hi[2], hi[3],
                 (unsigned long long)nonzero, (unsigned long long)pixels, rgba[center], rgba[center + 1],
                 rgba[center + 2], rgba[center + 3], (unsigned long long)hash);
+            std::string dir = plat::data_root() + "/frames";
+            plat::make_dirs(dir);
+            char path[1024];
+            if (snap.source_mrt == UINT32_MAX)
+                std::snprintf(path, sizeof path, "%s/probe_d%llu_p%llu_mrtNA_out%u_t%llx_%s.ppm", dir.c_str(),
+                    (unsigned long long)snap.draw, (unsigned long long)snap.pass,
+                    snap.output_target, (unsigned long long)snap.texture, snap.stage);
+            else
+                std::snprintf(path, sizeof path, "%s/probe_d%llu_p%llu_mrt%u_out%u_t%llx_%s.ppm", dir.c_str(),
+                    (unsigned long long)snap.draw, (unsigned long long)snap.pass, snap.source_mrt,
+                    snap.output_target, (unsigned long long)snap.texture, snap.stage);
+            if (FILE* f = plat::fopen_utf8(path, "wb")) {
+                std::fprintf(f, "P6\n%u %u\n255\n", snap.w, snap.h);
+                for (uint64_t i = 0; i < pixels; ++i) std::fwrite(rgba + i * 4, 1, 3, f);
+                std::fclose(f);
+            }
+            log("attachment probe: metadata producerDraw=%llu capturePass=%llu sourceMRT=%s%u outputTarget=%s%u texture=%llx source=%ux%u vkfmt=%u mip=%u layer=%u region=%u,%u %ux%u image=%s",
+                (unsigned long long)snap.draw, (unsigned long long)snap.pass,
+                snap.source_mrt == UINT32_MAX ? "NA/" : "", snap.source_mrt,
+                snap.output_target == UINT32_MAX ? "NA/" : "", snap.output_target,
+                (unsigned long long)snap.texture, snap.source_w, snap.source_h, snap.source_format,
+                snap.level, snap.layer, snap.source_x, snap.source_y, snap.w, snap.h, path);
             p_vkUnmapMemory(vk_device(), snap.s.buffer_memory);
+            if (snap.native_memory && p_vkMapMemory(vk_device(), snap.native_memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS) {
+                const uint32_t* words = static_cast<const uint32_t*>(p);
+                char rawpath[1024];
+                if (snap.source_mrt == UINT32_MAX)
+                    std::snprintf(rawpath, sizeof rawpath, "%s/probe_d%llu_p%llu_mrtNA_out%u_t%llx_%s.raw", dir.c_str(),
+                        (unsigned long long)snap.draw, (unsigned long long)snap.pass,
+                        snap.output_target, (unsigned long long)snap.texture, snap.stage);
+                else
+                    std::snprintf(rawpath, sizeof rawpath, "%s/probe_d%llu_p%llu_mrt%u_out%u_t%llx_%s.raw", dir.c_str(),
+                        (unsigned long long)snap.draw, (unsigned long long)snap.pass, snap.source_mrt,
+                        snap.output_target, (unsigned long long)snap.texture, snap.stage);
+                if (FILE* f = plat::fopen_utf8(rawpath, "wb")) {
+                    uint32_t header[3] = {snap.w, snap.h, snap.source_format};
+                    std::fwrite(header, sizeof(uint32_t), 3, f);
+                    std::fwrite(words, sizeof(uint32_t), size_t(pixels), f);
+                    std::fclose(f);
+                }
+                if (snap.source_format == VK_FORMAT_R32_SFLOAT) {
+                    const float* values = static_cast<const float*>(p);
+                    double sum = 0; float mn = INFINITY, mx = -INFINITY; uint64_t finite = 0, nan = 0, inf = 0;
+                    for (uint64_t i = 0; i < pixels; ++i) {
+                        float v = values[i];
+                        if (std::isnan(v)) ++nan; else if (std::isinf(v)) ++inf;
+                        else { mn = std::min(mn, v); mx = std::max(mx, v); sum += v; ++finite; }
+                    }
+                    log("attachment probe: R32_SFLOAT finite=%llu NaN=%llu Inf=%llu min=%g max=%g mean=%g raw=%s",
+                        (unsigned long long)finite, (unsigned long long)nan, (unsigned long long)inf,
+                        finite ? mn : 0.0f, finite ? mx : 0.0f, finite ? float(sum / finite) : 0.0f, rawpath);
+                } else {
+                    const unsigned mantissa[3] = {6,6,5};
+                    double sum[3]{}; float mn[3] = {INFINITY,INFINITY,INFINITY}, mx[3] = {-INFINITY,-INFINITY,-INFINITY};
+                    uint64_t finite[3]{}, nan[3]{}, inf[3]{};
+                    for (uint64_t i = 0; i < pixels; ++i) {
+                        unsigned packed = words[i], bits[3] = {packed & 0x7ffu, (packed >> 11) & 0x7ffu, packed >> 22};
+                        for (unsigned c = 0; c < 3; ++c) {
+                            unsigned e = (bits[c] >> mantissa[c]) & 31u, m = bits[c] & ((1u << mantissa[c]) - 1u);
+                            float v = e == 31 ? (m ? NAN : INFINITY) : e ? std::ldexp(float((1u << mantissa[c]) + m), int(e) - 15 - int(mantissa[c])) : std::ldexp(float(m), -14 - int(mantissa[c]));
+                            if (std::isnan(v)) ++nan[c]; else if (std::isinf(v)) ++inf[c];
+                            else { mn[c] = std::min(mn[c], v); mx[c] = std::max(mx[c], v); sum[c] += v; ++finite[c]; }
+                        }
+                    }
+                    log("attachment probe: B10G11R11 raw=%s R[min=%g max=%g mean=%g finite=%llu NaN=%llu Inf=%llu] G[min=%g max=%g mean=%g finite=%llu NaN=%llu Inf=%llu] B[min=%g max=%g mean=%g finite=%llu NaN=%llu Inf=%llu]",
+                        rawpath, mn[0], mx[0], finite[0] ? float(sum[0]/finite[0]) : 0, (unsigned long long)finite[0], (unsigned long long)nan[0], (unsigned long long)inf[0],
+                        mn[1], mx[1], finite[1] ? float(sum[1]/finite[1]) : 0, (unsigned long long)finite[1], (unsigned long long)nan[1], (unsigned long long)inf[1],
+                        mn[2], mx[2], finite[2] ? float(sum[2]/finite[2]) : 0, (unsigned long long)finite[2], (unsigned long long)nan[2], (unsigned long long)inf[2]);
+                }
+                p_vkUnmapMemory(vk_device(), snap.native_memory);
+            }
         } else if (!snap.raw_format) {
             write_ppm(snap.s, snap.w, snap.h, 0, snap.draw);  // frames/00000_<draw in hex>.ppm
         }
+        if (snap.native_buffer) p_vkDestroyBuffer(vk_device(), snap.native_buffer, nullptr);
+        if (snap.native_memory) p_vkFreeMemory(vk_device(), snap.native_memory, nullptr);
         snap.s.destroy(vk_device());
     }
     g_snaps.clear();
