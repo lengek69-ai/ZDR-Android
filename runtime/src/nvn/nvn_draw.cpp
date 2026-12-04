@@ -2337,6 +2337,20 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
 
     trace_skin(indexed, c, vs, fs);
+    bool probe_coverage_query = false;
+    if (g_probe_active && g_stats.done > g_probe_draw) {
+        for (const ResolvedTexture& r : g_textures.active_resolved()) {
+            if (!r.gpu_image || !r.texture) continue;
+            for (uint32_t k = 0; k < g_probe_count; ++k) {
+                if (!g_probe_targets[k].consumed && g_probe_targets[k].image == r.gpu_image) {
+                    probe_coverage_query = debug_probe_coverage_begin(cb, g_stats.done + 1,
+                        g_pass_serial, vs ? vs->hash.c_str() : "-", fs ? fs->hash.c_str() : "-");
+                    break;
+                }
+            }
+            if (probe_coverage_query) break;
+        }
+    }
     if (indexed) {
         uint32_t count = uint32_t(c.i[0]);
         if (exp_draw && s_exp3d == 2) count = std::min(count, 3u);
@@ -2362,6 +2376,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         occlusion_query_end(cb, oq);
         if (q) zero_draws_end(cb);
     }
+    if (probe_coverage_query) debug_probe_coverage_end(cb);
     g_stats.done++;
     if (probe_draw_wanted(g_stats.done, t, vs, fs)) {
         g_probe_draw = g_stats.done;

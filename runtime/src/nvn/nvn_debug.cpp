@@ -456,6 +456,10 @@ struct Snap {
     uint32_t source_mrt = UINT32_MAX, output_target = UINT32_MAX;
 };
 std::vector<Snap> g_snaps;
+VkQueryPool g_probe_coverage_pool = VK_NULL_HANDLE;
+bool g_probe_coverage_recorded = false, g_probe_coverage_ended = false;
+uint64_t g_probe_coverage_draw = 0, g_probe_coverage_pass = 0;
+std::string g_probe_coverage_vs, g_probe_coverage_fs;
 
 }  // namespace
 
@@ -631,9 +635,59 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint
     g_snaps.push_back(snap);
 }
 
-bool debug_snapshots_pending() { return !g_snaps.empty(); }
+void debug_probe_coverage_begin_submit(VkCommandBuffer cb) {
+    g_probe_coverage_recorded = g_probe_coverage_ended = false;
+    if (!g_probe_coverage_pool) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qi.queryCount = 1;
+        const VkResult result = p_vkCreateQueryPool(vk_device(), &qi, nullptr, &g_probe_coverage_pool);
+        if (result != VK_SUCCESS) {
+            g_probe_coverage_pool = VK_NULL_HANDLE;
+            return;
+        }
+    }
+    p_vkCmdResetQueryPool(cb, g_probe_coverage_pool, 0, 1);
+}
+
+bool debug_probe_coverage_begin(VkCommandBuffer cb, uint64_t draw, uint64_t pass,
+                                const char* vs, const char* fs) {
+    if (!g_probe_coverage_pool || g_probe_coverage_recorded) return false;
+    p_vkCmdBeginQuery(cb, g_probe_coverage_pool, 0, 0);
+    g_probe_coverage_recorded = true;
+    g_probe_coverage_ended = false;
+    g_probe_coverage_draw = draw, g_probe_coverage_pass = pass;
+    g_probe_coverage_vs = vs ? vs : "-", g_probe_coverage_fs = fs ? fs : "-";
+    log("attachment probe: coverage query begin draw=%llu pass=%llu VS=%s FS=%s (non-precise occlusion samples passing raster/depth/stencil)",
+        (unsigned long long)draw, (unsigned long long)pass,
+        g_probe_coverage_vs.c_str(), g_probe_coverage_fs.c_str());
+    return true;
+}
+
+void debug_probe_coverage_end(VkCommandBuffer cb) {
+    if (!g_probe_coverage_recorded || g_probe_coverage_ended) return;
+    p_vkCmdEndQuery(cb, g_probe_coverage_pool, 0);
+    g_probe_coverage_ended = true;
+}
+
+bool debug_snapshots_pending() {
+    return !g_snaps.empty() || (g_probe_coverage_recorded && g_probe_coverage_ended);
+}
 
 void debug_snapshots_write() {  // after the submit's fence
+    if (g_probe_coverage_recorded && g_probe_coverage_ended) {
+        uint64_t samples = 0;
+        const VkResult result = p_vkGetQueryPoolResults(vk_device(), g_probe_coverage_pool, 0, 1,
+            sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT);
+        if (result == VK_SUCCESS)
+            log("attachment probe: coverage query result draw=%llu pass=%llu VS=%s FS=%s nonPreciseSamplesPassed=%llu",
+                (unsigned long long)g_probe_coverage_draw, (unsigned long long)g_probe_coverage_pass,
+                g_probe_coverage_vs.c_str(), g_probe_coverage_fs.c_str(), (unsigned long long)samples);
+        else
+            log("attachment probe: coverage query result unavailable draw=%llu pass=%llu VkResult=%d",
+                (unsigned long long)g_probe_coverage_draw, (unsigned long long)g_probe_coverage_pass, result);
+        g_probe_coverage_recorded = g_probe_coverage_ended = false;
+    }
     for (Snap& snap : g_snaps) {
         void* p = nullptr;
         if (snap.raw_format == VK_FORMAT_R16G16B16A16_SFLOAT &&

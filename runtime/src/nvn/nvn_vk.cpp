@@ -883,6 +883,7 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     if (!begin(true)) return;
     draw_begin_submit();
     gpu_profile_begin(g_cb);
+    debug_probe_coverage_begin_submit(g_cb);
     zero_draws_begin_submit(g_cb);
     occlusion_begin_submit(g_cb);
     // Pipelined: the part up to the last dispatch is queued as soon as it is recorded (nvn_frames.cpp). Not with the
