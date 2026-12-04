@@ -1378,8 +1378,8 @@ void probe_log_selected_draw(const Targets& t, const ShaderInfo* vs, const Shade
         lineage.first_writer_pass = lineage.last_writer_pass = g_pass_serial;
         lineage.last_writer_target = k;
         lineage.last_writer_frame = g_frame.load(std::memory_order_relaxed);
-        lineage.last_writer_shader_exports = fs && std::any_of(fs->refl.fragment_outputs.begin(),
-            fs->refl.fragment_outputs.end(), [k](const ShaderIo& io) { return io.location == k; });
+        lineage.last_writer_shader_exports = fs && std::any_of(fs->refl.fragment_outputs().begin(),
+            fs->refl.fragment_outputs().end(), [k](const ShaderIo& io) { return io.location == k; });
         lineage.last_writer_vs = vs ? vs->hash : "-";
         lineage.last_writer_fs = fs ? fs->hash : "-";
         const BlendTarget& b = blend[k];
@@ -2447,8 +2447,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             for (uint32_t source = 0; source < g_probe_count; ++source) {
                 AttachmentProbeTarget& p = g_probe_targets[source];
                 if (!p.consumed && p.image == written) {
-                    const bool shader_exports = fs && std::any_of(fs->refl.fragment_outputs.begin(),
-                        fs->refl.fragment_outputs.end(), [output](const ShaderIo& io) { return io.location == output; });
+                    const bool shader_exports = fs && std::any_of(fs->refl.fragment_outputs().begin(),
+                        fs->refl.fragment_outputs().end(), [output](const ShaderIo& io) { return io.location == output; });
                     if (!p.interacted) {
                         p.interacted = true;
                         p.overwrite_draw = g_stats.done, p.overwrite_pass = g_pass_serial, p.overwrite_target = output;
