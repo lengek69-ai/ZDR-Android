@@ -112,6 +112,7 @@ AttachmentProbeTarget g_probe_targets[8]{};
 uint32_t g_probe_count = 0, g_probe_consumer_outputs = 0;
 uint64_t g_probe_draw = 0;
 bool g_probe_active = false;
+bool g_probe_present_captured = false;
 
 bool probe_draw_wanted(uint64_t draw) {
     static const std::vector<uint64_t> draws = [] {
@@ -1157,6 +1158,7 @@ inline void effective_draw_state_overrides(const Targets& t, bool tex_empty, Ble
 void probe_log_selected_draw(const Targets& t, const ShaderInfo* vs, const ShaderInfo* fs) {
     g_probe_count = std::min<uint32_t>(t.color_count, 8);
     g_probe_active = true;
+    g_probe_present_captured = false;
     BlendTarget blend[8]; ChannelMaskInfo mask{}; DepthStencilInfo depth{};
     effective_draw_state_overrides(t, g_textures.active_handles().empty(), blend, mask, depth);
     log("attachment probe: selected draw %llu pass %llu attachments %u extent %ux%u renderArea %ux%u viewport %.2f,%.2f %.2fx%.2f scissor %d,%d %ux%u",
@@ -2205,6 +2207,12 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
 }
 
 }  // namespace
+
+void attachment_probe_present(VkCommandBuffer cb, GpuImage* src, uint64_t texture) {
+    if (!g_probe_active || g_probe_present_captured || !src || src->layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
+    debug_probe_snapshot(cb, *src, g_probe_draw, "pre-present-source", texture, src->format, 0, 0);
+    g_probe_present_captured = true;
+}
 
 // A game that knows nobody reads its linear targets for a while pauses their copies (P5R: during films, whose
 // screen hides the 3D its culling serves; ~1.5 ms of the render thread per frame on the Adreno 610).

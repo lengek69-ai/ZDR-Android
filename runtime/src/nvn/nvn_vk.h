@@ -431,6 +431,7 @@ void frame_sig_flush(uint64_t presents);  // NX_FRAME_SIG=1: the frame's draw si
 void debug_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw);
 void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, const char* stage,
                           uint64_t texture, VkFormat format, uint32_t level, uint32_t layer);
+void attachment_probe_present(VkCommandBuffer cb, GpuImage* src, uint64_t texture);
 extern uint32_t g_snap_layer, g_snap_level;  // the layer and level debug_snapshot reads (default 0)
 void debug_snapshots_write();  // nvn_pipeline.cpp: before an image is freed
 

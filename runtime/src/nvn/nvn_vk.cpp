@@ -1001,6 +1001,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
             p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
         }
     }
+    attachment_probe_present(g_cb, src, texture);  // the final game image before display composition/presentation
     bool drawn = src && present_pass_record(g_cb, *src, crop, index);  // nvn_present.cpp: leaves dst PRESENT_SRC
     if (src && !drawn) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1031,10 +1032,12 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     // Reset cross-submit compute regions at the end of the frame; written_take()
     // inside frame_submit() will collect any remaining untaken regions first.
     // Submit the frame's render work with signal = image_ready.
+    const bool probe_snapshots = debug_snapshots_pending();
     if (async_gpu())  // the blit's fence is not waited for (vkQueuePresentKHR waits on `rendered`); a dumped frame is
-        frame_submit(acquired, rendered, {}, dump);
+        frame_submit(acquired, rendered, {}, dump || probe_snapshots);
     else
         end_and_wait(acquired, rendered);
+    if (probe_snapshots) debug_snapshots_write();
     replay::written_reset();
     if (dump) frame_dump_write(*src, presents);
     if (due) debug_dump_textures(presents);

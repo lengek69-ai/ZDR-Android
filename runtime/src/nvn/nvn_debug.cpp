@@ -449,6 +449,7 @@ struct Snap {
     uint64_t texture = 0;
     uint32_t source_format = 0, level = 0, layer = 0;
     uint32_t source_w = 0, source_h = 0;
+    uint32_t source_x = 0, source_y = 0;
 };
 std::vector<Snap> g_snaps;
 
@@ -548,13 +549,32 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, cons
         return;
     }
     const uint32_t mip_w = std::max(1u, img.width >> level), mip_h = std::max(1u, img.height >> level);
-    constexpr uint32_t kRegion = 64;
-    const uint32_t w = std::min(kRegion, mip_w), h = std::min(kRegion, mip_h);
-    const int32_t x = int32_t((mip_w - w) / 2), y = int32_t((mip_h - h) / 2);
+    struct Region { bool set = false; uint32_t x = 0, y = 0, w = 64, h = 64; };
+    static const Region region = [] {
+        Region r;
+        const char* e = std::getenv("NX_TRACE_ATTACHMENT_REGION");
+        if (!e) return r;
+        uint64_t v[4]{};
+        for (uint32_t k = 0; k < 4; ++k) {
+            char* end = nullptr;
+            v[k] = std::strtoull(e, &end, 10);
+            if (end == e || v[k] > UINT32_MAX || (k < 3 && *end != ',')) return r;
+            e = k < 3 ? end + 1 : end;
+        }
+        if (*e || !v[2] || !v[3]) return r;
+        r.set = true;
+        r.x = uint32_t(v[0]), r.y = uint32_t(v[1]);
+        r.w = std::min(uint32_t(v[2]), 256u), r.h = std::min(uint32_t(v[3]), 256u);
+        return r;
+    }();
+    const uint32_t w = std::min(region.w, mip_w), h = std::min(region.h, mip_h);
+    const uint32_t x = region.set ? std::min(region.x, mip_w - w) : (mip_w - w) / 2;
+    const uint32_t y = region.set ? std::min(region.y, mip_h - h) : (mip_h - h) / 2;
     Snap snap;
     snap.w = w, snap.h = h, snap.draw = draw, snap.probe = true;
     snap.texture = texture, snap.source_format = uint32_t(format), snap.level = level, snap.layer = layer;
     snap.source_w = mip_w, snap.source_h = mip_h;
+    snap.source_x = x, snap.source_y = y;
     std::snprintf(snap.stage, sizeof snap.stage, "%s", stage ? stage : "capture");
     if (!make_scratch(snap.s, w, h)) { snap.s.destroy(vk_device()); return; }
     const VkImageLayout back = img.layout;
@@ -565,8 +585,8 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, cons
     transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
-    blit.srcOffsets[0] = {x, y, 0};
-    blit.srcOffsets[1] = {x + int32_t(w), y + int32_t(h), 1};
+    blit.srcOffsets[0] = {int32_t(x), int32_t(y), 0};
+    blit.srcOffsets[1] = {int32_t(x + w), int32_t(y + h), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[1] = {int32_t(w), int32_t(h), 1};
     p_vkCmdBlitImage(cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.s.image,
@@ -624,9 +644,10 @@ void debug_snapshots_write() {  // after the submit's fence
                 nonzero += nz;
             }
             const uint64_t center = (uint64_t(snap.h / 2) * snap.w + snap.w / 2) * 4;
-            log("attachment probe: %s draw %llu tex %llx vkfmt %u source %ux%u mip %u layer %u region %ux%u RGBA8 min %u,%u,%u,%u max %u,%u,%u,%u nonzero %llu/%llu sample %u,%u,%u,%u hash %016llx",
+            log("attachment probe: %s draw %llu tex %llx vkfmt %u source %ux%u mip %u layer %u region %ux%u at %u,%u RGBA8 min %u,%u,%u,%u max %u,%u,%u,%u nonzero %llu/%llu sample %u,%u,%u,%u hash %016llx",
                 snap.stage, (unsigned long long)snap.draw, (unsigned long long)snap.texture, snap.source_format,
-                snap.source_w, snap.source_h, snap.level, snap.layer, snap.w, snap.h, lo[0], lo[1], lo[2], lo[3],
+                snap.source_w, snap.source_h, snap.level, snap.layer, snap.w, snap.h, snap.source_x, snap.source_y,
+                lo[0], lo[1], lo[2], lo[3],
                 hi[0], hi[1], hi[2], hi[3],
                 (unsigned long long)nonzero, (unsigned long long)pixels, rgba[center], rgba[center + 1],
                 rgba[center + 2], rgba[center + 3], (unsigned long long)hash);
