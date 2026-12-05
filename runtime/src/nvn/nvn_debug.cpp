@@ -459,7 +459,7 @@ std::vector<Snap> g_snaps;
 struct DepthStencilSnap {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    uint32_t w = 0, h = 0, x = 0, y = 0;
+    uint32_t w = 0, h = 0, x = 0, y = 0, level = 0, layer = 0;
     uint64_t draw = 0, pass = 0, frame = 0, texture = 0;
     char stage[32] = {};
 };
@@ -645,7 +645,8 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint
 }
 
 void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint64_t pass,
-                               uint64_t frame, const char* stage, uint64_t texture) {
+                               uint64_t frame, const char* stage, uint64_t texture,
+                               uint32_t level, uint32_t layer) {
     if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || !(img.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
         log("attachment probe: skip depth/stencil capture stage=%s draw=%llu: image missing or lacks both aspects",
             stage ? stage : "ds", (unsigned long long)draw);
@@ -658,6 +659,13 @@ void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw,
             stage ? stage : "ds", (unsigned long long)draw, (unsigned long long)texture, int(img.format));
         return;
     }
+    if (level >= img.levels || layer >= img.layers) {
+        log("attachment probe: skip depth/stencil capture stage=%s draw=%llu: invalid view level=%u layer=%u (image %u levels, %u layers)",
+            stage ? stage : "ds", (unsigned long long)draw, level, layer, img.levels, img.layers);
+        return;
+    }
+    const uint32_t mip_w = std::max(1u, img.width >> level);
+    const uint32_t mip_h = std::max(1u, img.height >> level);
     struct Region { bool set = false; uint32_t x = 0, y = 0, w = 256, h = 256; };
     static const Region region = [] {
         Region r;
@@ -676,16 +684,16 @@ void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw,
         r.w = std::min(uint32_t(v[2]), 256u), r.h = std::min(uint32_t(v[3]), 256u);
         return r;
     }();
-    const uint32_t w = std::min(img.width, region.w), h = std::min(img.height, region.h);
+    const uint32_t w = std::min(mip_w, region.w), h = std::min(mip_h, region.h);
     if (!w || !h) {
         log("attachment probe: skip depth/stencil capture stage=%s draw=%llu: zero-sized image %ux%u",
             stage ? stage : "ds", (unsigned long long)draw, img.width, img.height);
         return;
     }
-    const uint32_t x = region.set ? std::min(region.x, img.width - w) : std::min(512u, img.width - w);
-    const uint32_t y = region.set ? std::min(region.y, img.height - h) : std::min(256u, img.height - h);
+    const uint32_t x = region.set ? std::min(region.x, mip_w - w) : std::min(512u, mip_w - w);
+    const uint32_t y = region.set ? std::min(region.y, mip_h - h) : std::min(256u, mip_h - h);
     DepthStencilSnap snap;
-    snap.w = w; snap.h = h; snap.x = x; snap.y = y;
+    snap.w = w; snap.h = h; snap.x = x; snap.y = y; snap.level = level; snap.layer = layer;
     snap.draw = draw; snap.pass = pass; snap.frame = frame; snap.texture = texture;
     std::snprintf(snap.stage, sizeof snap.stage, "%s", stage ? stage : "ds");
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -714,7 +722,7 @@ void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw,
     transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy copies[2]{};
     copies[0].bufferOffset = 0;
-    copies[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    copies[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, level, layer, 1};
     copies[0].imageOffset = {int32_t(x), int32_t(y), 0};
     copies[0].imageExtent = {w, h, 1};
     copies[1] = copies[0];
@@ -722,10 +730,10 @@ void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw,
     copies[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
     p_vkCmdCopyImageToBuffer(cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.buffer, 2, copies);
     if (back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb, img, back);
-    log("attachment probe: depth-stencil capture stage=%s draw=%llu pass=%llu frame=%llu texture=%llx VkFormat=%d aspect=0x%x layoutBefore=%d layoutAfter=%d extent=%ux%u region=%u,%u %ux%u depthOffset=0 stencilOffset=%llu bytesPerAspectTexel=4,1",
+    log("attachment probe: depth-stencil capture stage=%s draw=%llu pass=%llu frame=%llu texture=%llx VkFormat=%d aspect=0x%x mip=%u layer=%u extent=%ux%u region=%u,%u %ux%u layoutBefore=%d layoutAfter=%d depthOffset=0 stencilOffset=%llu bytesPerAspectTexel=4,1",
         snap.stage, (unsigned long long)draw, (unsigned long long)pass, (unsigned long long)frame,
-        (unsigned long long)texture, int(img.format), img.aspect, int(back), int(back), img.width, img.height,
-        x, y, w, h, (unsigned long long)(uint64_t(w) * h * 4));
+        (unsigned long long)texture, int(img.format), img.aspect, level, layer, mip_w, mip_h,
+        x, y, w, h, int(back), int(back), (unsigned long long)(uint64_t(w) * h * 4));
     g_depth_stencil_snaps.push_back(snap);
 }
 
