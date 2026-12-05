@@ -646,9 +646,44 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint
 
 void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint64_t pass,
                                uint64_t frame, const char* stage, uint64_t texture) {
-    if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || !(img.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) return;
-    const uint32_t w = std::min(img.width, 256u), h = std::min(img.height, 256u);
-    const uint32_t x = std::min(512u, img.width - w), y = std::min(256u, img.height - h);
+    if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || !(img.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+        log("attachment probe: skip depth/stencil capture stage=%s draw=%llu: image missing or lacks both aspects",
+            stage ? stage : "ds", (unsigned long long)draw);
+        return;
+    }
+    // The readback layout below is specifically D32_SFLOAT_S8_UINT: 4 bytes of depth
+    // followed by a separate 1-byte stencil aspect per texel.
+    if (img.format != VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        log("attachment probe: skip depth/stencil capture stage=%s draw=%llu texture=%llx: unsupported VkFormat=%d (expected D32_SFLOAT_S8_UINT)",
+            stage ? stage : "ds", (unsigned long long)draw, (unsigned long long)texture, int(img.format));
+        return;
+    }
+    struct Region { bool set = false; uint32_t x = 0, y = 0, w = 256, h = 256; };
+    static const Region region = [] {
+        Region r;
+        const char* e = std::getenv("NX_TRACE_ATTACHMENT_REGION");
+        if (!e) return r;
+        uint64_t v[4]{};
+        for (uint32_t k = 0; k < 4; ++k) {
+            char* end = nullptr;
+            v[k] = std::strtoull(e, &end, 10);
+            if (end == e || v[k] > UINT32_MAX || (k < 3 && *end != ',')) return r;
+            e = k < 3 ? end + 1 : end;
+        }
+        if (*e || !v[2] || !v[3]) return r;
+        r.set = true;
+        r.x = uint32_t(v[0]), r.y = uint32_t(v[1]);
+        r.w = std::min(uint32_t(v[2]), 256u), r.h = std::min(uint32_t(v[3]), 256u);
+        return r;
+    }();
+    const uint32_t w = std::min(img.width, region.w), h = std::min(img.height, region.h);
+    if (!w || !h) {
+        log("attachment probe: skip depth/stencil capture stage=%s draw=%llu: zero-sized image %ux%u",
+            stage ? stage : "ds", (unsigned long long)draw, img.width, img.height);
+        return;
+    }
+    const uint32_t x = region.set ? std::min(region.x, img.width - w) : std::min(512u, img.width - w);
+    const uint32_t y = region.set ? std::min(region.y, img.height - h) : std::min(256u, img.height - h);
     DepthStencilSnap snap;
     snap.w = w; snap.h = h; snap.x = x; snap.y = y;
     snap.draw = draw; snap.pass = pass; snap.frame = frame; snap.texture = texture;
@@ -657,7 +692,11 @@ void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw,
     bi.size = uint64_t(w) * h * 8;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkDevice d = vk_device();
-    if (p_vkCreateBuffer(d, &bi, nullptr, &snap.buffer) != VK_SUCCESS) return;
+    if (p_vkCreateBuffer(d, &bi, nullptr, &snap.buffer) != VK_SUCCESS) {
+        log("attachment probe: depth/stencil capture stage=%s draw=%llu: vkCreateBuffer failed",
+            snap.stage, (unsigned long long)draw);
+        return;
+    }
     VkMemoryRequirements req{};
     p_vkGetBufferMemoryRequirements(d, snap.buffer, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -667,6 +706,8 @@ void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw,
         p_vkBindBufferMemory(d, snap.buffer, snap.memory, 0) != VK_SUCCESS) {
         if (snap.memory) p_vkFreeMemory(d, snap.memory, nullptr);
         p_vkDestroyBuffer(d, snap.buffer, nullptr);
+        log("attachment probe: depth/stencil capture stage=%s draw=%llu: host-visible buffer allocation/bind failed",
+            snap.stage, (unsigned long long)draw);
         return;
     }
     const VkImageLayout back = img.layout;
