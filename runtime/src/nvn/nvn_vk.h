@@ -434,7 +434,8 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint
                           uint32_t level, uint32_t layer, uint32_t source_mrt,
                           uint32_t output_target);
 void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint64_t pass,
-                               uint64_t frame, const char* stage, uint64_t texture);
+                               uint64_t frame, const char* stage, uint64_t texture,
+                               uint32_t level, uint32_t layer);
 void debug_probe_coverage_begin_submit(VkCommandBuffer cb);
 bool debug_probe_coverage_begin(VkCommandBuffer cb, uint64_t draw, uint64_t pass,
                                 const char* vs, const char* fs);
