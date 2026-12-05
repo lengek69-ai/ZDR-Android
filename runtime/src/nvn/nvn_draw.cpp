@@ -125,6 +125,15 @@ std::string g_probe_first_consumer_vs[8], g_probe_first_consumer_fs[8];
 GpuImage* g_probe_forward_image = nullptr;
 uint64_t g_probe_forward_texture = 0;
 uint32_t g_probe_forward_stage = 0;
+struct ProbeForwardNode { GpuImage* image = nullptr; uint64_t texture = 0; };
+ProbeForwardNode g_probe_forward_nodes[16]{};
+uint32_t g_probe_forward_node_count = 0, g_probe_forward_captures = 0;
+void probe_forward_add(GpuImage* image, uint64_t texture) {
+    if (!image || g_probe_forward_node_count >= 16) return;
+    for (uint32_t i = 0; i < g_probe_forward_node_count; ++i)
+        if (g_probe_forward_nodes[i].image == image) return;
+    g_probe_forward_nodes[g_probe_forward_node_count++] = {image, texture};
+}
 struct ProbeForwardCapture {
     bool pending = false;
     GpuImage* image = nullptr;
@@ -173,6 +182,15 @@ bool probe_immediate() {
     static const bool on = std::getenv("NX_TRACE_ATTACHMENTS_IMMEDIATE") &&
                            std::strcmp(std::getenv("NX_TRACE_ATTACHMENTS_IMMEDIATE"), "0") != 0;
     return on;
+}
+
+bool probe_split_draw(uint64_t draw) {
+    static const std::vector<uint64_t> draws = [] {
+        std::vector<uint64_t> v; const char* e = std::getenv("NX_TRACE_ATTACHMENT_SPLIT_DRAWS");
+        while (e && *e) { char* end = nullptr; uint64_t n = std::strtoull(e, &end, 10); if (end == e) break; v.push_back(n); e = *end == ',' ? end + 1 : *end ? nullptr : end; }
+        return v;
+    }();
+    return std::find(draws.begin(), draws.end(), draw) != draws.end();
 }
 
 
@@ -250,6 +268,7 @@ void probe_capture_pass(VkCommandBuffer cb, const char* stage) {
                 g_probe_forward_image = f.image;
                 g_probe_forward_texture = f.texture;
                 g_probe_forward_stage = f.stage + 1;
+                probe_forward_add(f.image, f.texture);
                 attached = true;
                 break;
             }
@@ -1950,6 +1969,13 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     g_draw_prof.inputs += t_after_inputs - t_after_sets;
     g_is_3d_scene_draw = false;
     check_vertex_ranges(vs, fs, indexed, c, in);  // NX_CHECK_VERTS (nvn_written.cpp)
+    const bool probe_pre_ds = probe_split_draw(g_stats.done + 1) && g_stats.done + 1 == 54658 &&
+        vs && fs && vs->hash == "4a22862d934f0fcd" && fs->hash == "93baaf400f4980ca" && tt.depth;
+    if (probe_pre_ds && g_rendering) {
+        GpuImage* ds = image_of(tt.depth);
+        draw_end_rendering(cb, 6);
+        if (ds) debug_probe_depth_stencil(cb, *ds, 54658, g_pass_serial, g_frame.load(), "before_d54658", tt.depth);
+    }
     if (!g_rendering) {
         GpuImage* c0_pre = tt.color_count && tt.colors[0] ? image_of(tt.colors[0]) : nullptr;
         s_pass_fresh_bake = (c0_pre && !c0_pre->rendered && !tt.depth);
@@ -1989,6 +2015,22 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         s_format_targets_ver = used_detached ? 0 : cur_t_ver;
     }
 
+    bool probe_ds_override = false;
+    bool saved_depth_test = g_state.depth.depth_test, saved_stencil_test = g_state.depth.stencil_test;
+    std::string probe_ds_mode;
+    if (g_stats.done + 1 == 54658 && probe_split_draw(54658) && vs && fs &&
+        vs->hash == "4a22862d934f0fcd" && fs->hash == "93baaf400f4980ca") {
+        const char* e = std::getenv("NX_TRACE_ATTACHMENT_DS_MODE");
+        probe_ds_mode = e ? e : "baseline";
+        if (probe_ds_mode == "depth_off" || probe_ds_mode == "both_off") g_state.depth.depth_test = false;
+        if (probe_ds_mode == "stencil_off" || probe_ds_mode == "both_off") g_state.depth.stencil_test = false;
+        if (probe_ds_mode == "baseline" || probe_ds_mode == "depth_off" || probe_ds_mode == "stencil_off" || probe_ds_mode == "both_off") {
+            probe_ds_override = probe_ds_mode != "baseline";
+            if (probe_ds_override) ++replay::g_pipeline_state_version, ++replay::g_dynamic_state_version;
+            log("attachment probe: DS A/B draw=54658 mode=%s requested depthTest=%u stencilTest=%u (temporary; restored after draw)",
+                probe_ds_mode.c_str(), g_state.depth.depth_test, g_state.depth.stencil_test);
+        }
+    }
     const uint64_t t_before_pipe = draw_fast_ticks();
     g_draw_prof.pass += t_before_pipe - t_after_inputs;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -2083,7 +2125,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         uw_ui_vertex_shader(vs);
     }
     static const bool s_diag_stats_on = std::getenv("NX_RESTART_STATS") != nullptr || std::getenv("NX_FRAME_DRAWS") != nullptr;
-    const bool allow_fast_pipe = !g_uw_wide && !live_flags() && !__builtin_expect(s_uw_trace.active, 0) && !__builtin_expect(s_diag_stats_on, 0);
+    const bool allow_fast_pipe = !probe_ds_override && !g_uw_wide && !live_flags() && !__builtin_expect(s_uw_trace.active, 0) && !__builtin_expect(s_diag_stats_on, 0);
     const size_t pf_bucket = (((reinterpret_cast<uintptr_t>(vs) >> 4) ^ (reinterpret_cast<uintptr_t>(fs) >> 3) ^
                                (reinterpret_cast<uintptr_t>(fs) >> 11) ^ (s_cached_pipe_hash_lo >> 17) ^ eff_mode) &
                               (kPipeFastBuckets - 1));
@@ -2239,6 +2281,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     const uint64_t t_after_pipe = draw_fast_ticks();
     g_draw_prof.pipe += t_after_pipe - t_before_pipe;
     if (!pipeline) {
+        if (probe_ds_override) { g_state.depth.depth_test = saved_depth_test; g_state.depth.stencil_test = saved_stencil_test; ++replay::g_pipeline_state_version; ++replay::g_dynamic_state_version; }
         sets_abort_draw();
         g_stats.no_pipeline++;
         return false;
@@ -2376,6 +2419,10 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         occlusion_query_end(cb, oq);
         if (q) zero_draws_end(cb);
     }
+    if (probe_ds_override) {
+        g_state.depth.depth_test = saved_depth_test; g_state.depth.stencil_test = saved_stencil_test;
+        ++replay::g_pipeline_state_version; ++replay::g_dynamic_state_version;
+    }
     if (probe_coverage_query) debug_probe_coverage_end(cb);
     g_stats.done++;
     if (probe_draw_wanted(g_stats.done, t, vs, fs)) {
@@ -2392,11 +2439,13 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         bool forward_sample = false;
         for (const ResolvedTexture& r : g_textures.active_resolved()) {
             if (!r.gpu_image || !r.texture) continue;
-            if (g_probe_forward_image && r.gpu_image == g_probe_forward_image &&
-                g_probe_forward_stage < 5 && !g_probe_forward_capture.pending) {
+            bool forward_input = false;
+            for (uint32_t node = 0; node < g_probe_forward_node_count; ++node)
+                forward_input |= g_probe_forward_nodes[node].image == r.gpu_image;
+            if (forward_input && g_probe_forward_captures < 16 && !g_probe_forward_capture.pending) {
                 forward_sample = true;
-                log("attachment probe: forward input stage=%u draw=%llu pass=%llu sampled texture=%llx image=%p view=%p sampler=%p layout=%d ready=%u",
-                    g_probe_forward_stage, (unsigned long long)g_stats.done,
+                log("attachment probe: forward input draw=%llu pass=%llu sampled texture=%llx image=%p view=%p sampler=%p layout=%d ready=%u",
+                    (unsigned long long)g_stats.done,
                     (unsigned long long)g_pass_serial, (unsigned long long)r.texture,
                     (void*)r.gpu_image, (void*)r.vk_view, (void*)r.vk_sampler,
                     int(r.vk_layout), r.ready_cached);
@@ -2432,6 +2481,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 g_probe_forward_image = image_of(t.colors[0]);
                 g_probe_forward_texture = t.colors[0];
                 g_probe_forward_stage = 1;
+                probe_forward_add(g_probe_forward_image, t.colors[0]);
                 log("attachment probe: forward chain starts after MRT4 consumer draw=%llu output texture=%llx image=%p",
                     (unsigned long long)g_stats.done, (unsigned long long)t.colors[0],
                     (void*)g_probe_forward_image);
@@ -2449,7 +2499,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 f.pass = g_pass_serial;
                 f.frame = g_frame.load(std::memory_order_relaxed);
                 f.output = 0;
-                f.stage = g_probe_forward_stage;
+                f.stage = ++g_probe_forward_captures;
                 f.vs = vs ? vs->hash : "-";
                 f.fs = fs ? fs->hash : "-";
             }
@@ -2500,6 +2550,42 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             }
         }
     }
+    if (probe_split_draw(g_stats.done) && (g_stats.done == 54658 || g_stats.done == 54659)) {
+        const uint64_t selected = g_stats.done;
+        log("attachment probe: targeted split draw=%llu pass=%llu indexed=%u count=%u instances=%u firstIndexOrVertex=%d vertexOffset=%d firstInstance=%d indexType=%d viewport=%.3f,%.3f %.3fx%.3f depthRange=%.6g..%.6g scissor=%d,%d %ux%u cull=%u frontFace=%u topology=%u pipeline=%p keyHash=%016llx%016llx formatsHash=%016llx depthTest=%u depthWrite=%u depthCompare=%d depthBounds=%u %.6g..%.6g stencilTest=%u face0(func=%d ref=%u cmp=%#x write=%#x ops=%d,%d,%d) face1(func=%d ref=%u cmp=%#x write=%#x ops=%d,%d,%d); pass split changes tile-store/load behavior",
+            (unsigned long long)selected,(unsigned long long)g_pass_serial,indexed,
+            uint32_t(indexed ? c.i[0] : c.i[1]),uint32_t(std::max(1,c.i[3])),
+            indexed ? 0 : c.i[0],indexed ? c.i[1] : 0,c.i[2],int(in.index_type),
+            g_bound.viewport.x,g_bound.viewport.y,g_bound.viewport.width,g_bound.viewport.height,
+            g_bound.viewport.minDepth,g_bound.viewport.maxDepth,g_bound.scissor.offset.x,g_bound.scissor.offset.y,
+            g_bound.scissor.extent.width,g_bound.scissor.extent.height,g_bound.cull_mode,g_bound.front_face,g_bound.topology,
+            (void*)pipeline,(unsigned long long)s_cached_pipe_hash_hi,(unsigned long long)s_cached_pipe_hash_lo,
+            (unsigned long long)s_cached_formats_hash,g_bound.depth_test,g_bound.depth_write,
+            int(g_bound.depth_compare),g_bound.depth_bounds_test_enable,g_bound.depth_bounds_range[0],g_bound.depth_bounds_range[1],
+            g_bound.stencil_test,g_bound.stencil_ops[0].compareOp,g_bound.stencil[0],g_bound.stencil[1],g_bound.stencil[2],
+            g_bound.stencil_ops[0].failOp,g_bound.stencil_ops[0].depthFailOp,g_bound.stencil_ops[0].passOp,
+            g_bound.stencil_ops[1].compareOp,g_bound.stencil[3],g_bound.stencil[4],g_bound.stencil[5],
+            g_bound.stencil_ops[1].failOp,g_bound.stencil_ops[1].depthFailOp,g_bound.stencil_ops[1].passOp);
+        for (uint32_t k = 0; k < t.color_count && k < 8; ++k) {
+            const VkColorBlendEquationEXT& eq = g_bound.blend_eq[k];
+            log("attachment probe: targeted split color draw=%llu target=%u texture=%llx format=%d writeMask=0x%x blendEnable=%u factors=%d,%d,%d,%d ops=%d,%d",
+                (unsigned long long)selected,k,(unsigned long long)t.colors[k],
+                g_pass_images[k] ? int(g_pass_images[k]->format) : int(VK_FORMAT_UNDEFINED),
+                g_bound.write_mask[k],g_bound.blend_enable[k],int(eq.srcColorBlendFactor),int(eq.dstColorBlendFactor),
+                int(eq.srcAlphaBlendFactor),int(eq.dstAlphaBlendFactor),int(eq.colorBlendOp),int(eq.alphaBlendOp));
+        }
+        if (selected == 54658) probe_log_consumer_state(selected, 0x2f, t, vs, fs);
+        GpuImage* out = t.color_count && t.colors[0] ? image_of(t.colors[0]) : nullptr;
+        GpuImage* ds = tt.depth ? image_of(tt.depth) : nullptr;
+        draw_end_rendering(cb, 6);
+        if (out) {
+            char stage[40]; std::snprintf(stage,sizeof stage,"split_d%llu_%s",(unsigned long long)selected,
+                selected == 54658 && !probe_ds_mode.empty() ? probe_ds_mode.c_str() : "output");
+            debug_probe_snapshot(cb,*out,selected,g_pass_serial,g_frame.load(),stage,t.colors[0],out->format,
+                                 t.views.level[0],t.views.layer[0],UINT32_MAX,0);
+        }
+        if (selected == 54658 && ds) debug_probe_depth_stencil(cb,*ds,selected,g_pass_serial,g_frame.load(),"after_d54658",tt.depth);
+    }
     if (g_pass_draws++ == 0 && (exp_render_pass() & 4)) pass_end_only(cb, 9);  // NX_EXP_RP split: one more store and load
     if (gpu_profile_on())
         gpu_profile_count(0, uint64_t(uint32_t(indexed ? c.i[0] : c.i[1])) * uint64_t(std::max(1, c.i[3])));
@@ -2546,8 +2632,11 @@ void attachment_probe_copy(VkCommandBuffer cb, GpuImage* src, GpuImage* dst,
                            uint32_t src_level, uint32_t src_layer,
                            uint32_t dst_level, uint32_t dst_layer,
                            const int32_t* src_rect, const int32_t* dst_rect, bool blit) {
-    if (!g_probe_active || !src || !dst || src != g_probe_forward_image || g_probe_forward_stage >= 5) return;
-    const uint32_t stage = g_probe_forward_stage;
+    bool tracked = false;
+    for (uint32_t node = 0; node < g_probe_forward_node_count; ++node)
+        tracked |= g_probe_forward_nodes[node].image == src;
+    if (!g_probe_active || !src || !dst || !tracked || g_probe_forward_captures >= 16) return;
+    const uint32_t stage = ++g_probe_forward_captures;
     log("attachment probe: forward copy stage=%u kind=%s frame=%llu pass=%llu srcTexture=%llx srcImage=%p srcFormat=%x/%d srcLevel=%u srcLayer=%u srcRect=%d,%d %dx%d dstTexture=%llx dstImage=%p dstFormat=%x/%d dstLevel=%u dstLayer=%u dstRect=%d,%d %dx%d regionCapture=NX_TRACE_ATTACHMENT_REGION",
         stage, blit ? "blit" : "copy", (unsigned long long)g_frame.load(std::memory_order_relaxed),
         (unsigned long long)g_pass_serial, (unsigned long long)src_texture, (void*)src,
@@ -2562,6 +2651,7 @@ void attachment_probe_copy(VkCommandBuffer cb, GpuImage* src, GpuImage* dst,
     debug_probe_snapshot(cb, *dst, g_probe_draw, g_pass_serial,
         g_frame.load(std::memory_order_relaxed), label, dst_texture, dst->format,
         dst_level, dst_layer, UINT32_MAX, UINT32_MAX);
+    probe_forward_add(dst, dst_texture);
     g_probe_forward_image = dst;
     g_probe_forward_texture = dst_texture;
     g_probe_forward_stage = stage + 1;

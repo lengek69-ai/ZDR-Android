@@ -456,7 +456,16 @@ struct Snap {
     uint32_t source_mrt = UINT32_MAX, output_target = UINT32_MAX;
 };
 std::vector<Snap> g_snaps;
+struct DepthStencilSnap {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t w = 0, h = 0, x = 0, y = 0;
+    uint64_t draw = 0, pass = 0, frame = 0, texture = 0;
+    char stage[32] = {};
+};
+std::vector<DepthStencilSnap> g_depth_stencil_snaps;
 VkQueryPool g_probe_coverage_pool = VK_NULL_HANDLE;
+bool g_probe_coverage_precise = false;
 bool g_probe_coverage_recorded = false, g_probe_coverage_ended = false;
 uint64_t g_probe_coverage_draw = 0, g_probe_coverage_pass = 0;
 std::string g_probe_coverage_vs, g_probe_coverage_fs;
@@ -635,6 +644,50 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint
     g_snaps.push_back(snap);
 }
 
+void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint64_t pass,
+                               uint64_t frame, const char* stage, uint64_t texture) {
+    if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || !(img.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) return;
+    const uint32_t w = std::min(img.width, 256u), h = std::min(img.height, 256u);
+    const uint32_t x = std::min(512u, img.width - w), y = std::min(256u, img.height - h);
+    DepthStencilSnap snap;
+    snap.w = w; snap.h = h; snap.x = x; snap.y = y;
+    snap.draw = draw; snap.pass = pass; snap.frame = frame; snap.texture = texture;
+    std::snprintf(snap.stage, sizeof snap.stage, "%s", stage ? stage : "ds");
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = uint64_t(w) * h * 8;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkDevice d = vk_device();
+    if (p_vkCreateBuffer(d, &bi, nullptr, &snap.buffer) != VK_SUCCESS) return;
+    VkMemoryRequirements req{};
+    p_vkGetBufferMemoryRequirements(d, snap.buffer, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (p_vkAllocateMemory(d, &ai, nullptr, &snap.memory) != VK_SUCCESS ||
+        p_vkBindBufferMemory(d, snap.buffer, snap.memory, 0) != VK_SUCCESS) {
+        if (snap.memory) p_vkFreeMemory(d, snap.memory, nullptr);
+        p_vkDestroyBuffer(d, snap.buffer, nullptr);
+        return;
+    }
+    const VkImageLayout back = img.layout;
+    transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy copies[2]{};
+    copies[0].bufferOffset = 0;
+    copies[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    copies[0].imageOffset = {int32_t(x), int32_t(y), 0};
+    copies[0].imageExtent = {w, h, 1};
+    copies[1] = copies[0];
+    copies[1].bufferOffset = uint64_t(w) * h * 4;
+    copies[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+    p_vkCmdCopyImageToBuffer(cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.buffer, 2, copies);
+    if (back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb, img, back);
+    log("attachment probe: depth-stencil capture stage=%s draw=%llu pass=%llu frame=%llu texture=%llx VkFormat=%d aspect=0x%x layoutBefore=%d layoutAfter=%d extent=%ux%u region=%u,%u %ux%u depthOffset=0 stencilOffset=%llu bytesPerAspectTexel=4,1",
+        snap.stage, (unsigned long long)draw, (unsigned long long)pass, (unsigned long long)frame,
+        (unsigned long long)texture, int(img.format), img.aspect, int(back), int(back), img.width, img.height,
+        x, y, w, h, (unsigned long long)(uint64_t(w) * h * 4));
+    g_depth_stencil_snaps.push_back(snap);
+}
+
 void debug_probe_coverage_begin_submit(VkCommandBuffer cb) {
     g_probe_coverage_recorded = g_probe_coverage_ended = false;
     static const bool on = std::getenv("NX_TRACE_ATTACHMENTS") || std::getenv("NX_TRACE_ATTACHMENT_SHADERS");
@@ -643,6 +696,7 @@ void debug_probe_coverage_begin_submit(VkCommandBuffer cb) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_OCCLUSION;
         qi.queryCount = 1;
+        g_probe_coverage_precise = vk_features().occlusionQueryPrecise == VK_TRUE;
         const VkResult result = p_vkCreateQueryPool(vk_device(), &qi, nullptr, &g_probe_coverage_pool);
         if (result != VK_SUCCESS) {
             g_probe_coverage_pool = VK_NULL_HANDLE;
@@ -655,14 +709,16 @@ void debug_probe_coverage_begin_submit(VkCommandBuffer cb) {
 bool debug_probe_coverage_begin(VkCommandBuffer cb, uint64_t draw, uint64_t pass,
                                 const char* vs, const char* fs) {
     if (!g_probe_coverage_pool || g_probe_coverage_recorded) return false;
-    p_vkCmdBeginQuery(cb, g_probe_coverage_pool, 0, 0);
+    p_vkCmdBeginQuery(cb, g_probe_coverage_pool, 0,
+                      g_probe_coverage_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     g_probe_coverage_recorded = true;
     g_probe_coverage_ended = false;
     g_probe_coverage_draw = draw, g_probe_coverage_pass = pass;
     g_probe_coverage_vs = vs ? vs : "-", g_probe_coverage_fs = fs ? fs : "-";
-    log("attachment probe: coverage query begin draw=%llu pass=%llu VS=%s FS=%s (non-precise occlusion samples passing raster/depth/stencil)",
+    log("attachment probe: coverage query begin draw=%llu pass=%llu VS=%s FS=%s preciseSupported=%u mode=%s (occlusion samples passing raster/depth/stencil)",
         (unsigned long long)draw, (unsigned long long)pass,
-        g_probe_coverage_vs.c_str(), g_probe_coverage_fs.c_str());
+        g_probe_coverage_vs.c_str(), g_probe_coverage_fs.c_str(), g_probe_coverage_precise,
+        g_probe_coverage_precise ? "precise-count" : "boolean-nonzero-only");
     return true;
 }
 
@@ -673,7 +729,7 @@ void debug_probe_coverage_end(VkCommandBuffer cb) {
 }
 
 bool debug_snapshots_pending() {
-    return !g_snaps.empty() || (g_probe_coverage_recorded && g_probe_coverage_ended);
+    return !g_snaps.empty() || !g_depth_stencil_snaps.empty() || (g_probe_coverage_recorded && g_probe_coverage_ended);
 }
 
 void debug_snapshots_write() {  // after the submit's fence
@@ -682,14 +738,48 @@ void debug_snapshots_write() {  // after the submit's fence
         const VkResult result = p_vkGetQueryPoolResults(vk_device(), g_probe_coverage_pool, 0, 1,
             sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT);
         if (result == VK_SUCCESS)
-            log("attachment probe: coverage query result draw=%llu pass=%llu VS=%s FS=%s nonPreciseSamplesPassed=%llu",
+            log("attachment probe: coverage query result draw=%llu pass=%llu VS=%s FS=%s mode=%s samplesPassed=%llu",
                 (unsigned long long)g_probe_coverage_draw, (unsigned long long)g_probe_coverage_pass,
-                g_probe_coverage_vs.c_str(), g_probe_coverage_fs.c_str(), (unsigned long long)samples);
+                g_probe_coverage_vs.c_str(), g_probe_coverage_fs.c_str(),
+                g_probe_coverage_precise ? "precise-count" : "boolean-nonzero-only", (unsigned long long)samples);
         else
             log("attachment probe: coverage query result unavailable draw=%llu pass=%llu VkResult=%d",
                 (unsigned long long)g_probe_coverage_draw, (unsigned long long)g_probe_coverage_pass, result);
         g_probe_coverage_recorded = g_probe_coverage_ended = false;
     }
+    for (DepthStencilSnap& snap : g_depth_stencil_snaps) {
+        void* p = nullptr;
+        if (p_vkMapMemory(vk_device(), snap.memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS) {
+            const uint64_t pixels = uint64_t(snap.w) * snap.h;
+            const float* depth = static_cast<const float*>(p);
+            const uint8_t* stencil = static_cast<const uint8_t*>(p) + pixels * 4;
+            double sum = 0; float mn = INFINITY, mx = -INFINITY;
+            uint64_t bins[10]{}, outside = 0, stencil_counts[256]{};
+            for (uint64_t i = 0; i < pixels; ++i) {
+                const float v = depth[i];
+                if (std::isfinite(v)) { mn = std::min(mn, v); mx = std::max(mx, v); sum += v; if (v < 0 || v > 1) ++outside; else ++bins[std::min(9u, uint32_t(v * 10))]; }
+                ++stencil_counts[stencil[i]];
+            }
+            char path[1024];
+            std::string dir = plat::data_root() + "/frames"; plat::make_dirs(dir);
+            std::snprintf(path, sizeof path, "%s/probe_f%llu_d%llu_p%llu_t%llx_%s_depth.raw", dir.c_str(),
+                (unsigned long long)snap.frame, (unsigned long long)snap.draw, (unsigned long long)snap.pass,
+                (unsigned long long)snap.texture, snap.stage);
+            if (FILE* f = plat::fopen_utf8(path, "wb")) { uint32_t h[4] = {snap.w,snap.h,uint32_t(VK_FORMAT_D32_SFLOAT_S8_UINT),VK_IMAGE_ASPECT_DEPTH_BIT}; std::fwrite(h,4,4,f); std::fwrite(depth,4,size_t(pixels),f); std::fclose(f); }
+            log("attachment probe: depth stats stage=%s draw=%llu pass=%llu frame=%llu region=%u,%u %ux%u min=%g max=%g mean=%g outOf01=%llu bins[0..0.1,...,0.9..1]=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu raw=%s",
+                snap.stage,(unsigned long long)snap.draw,(unsigned long long)snap.pass,(unsigned long long)snap.frame,snap.x,snap.y,snap.w,snap.h,
+                mn,mx,float(sum/pixels),(unsigned long long)outside,(unsigned long long)bins[0],(unsigned long long)bins[1],(unsigned long long)bins[2],(unsigned long long)bins[3],(unsigned long long)bins[4],(unsigned long long)bins[5],(unsigned long long)bins[6],(unsigned long long)bins[7],(unsigned long long)bins[8],(unsigned long long)bins[9],path);
+            std::snprintf(path, sizeof path, "%s/probe_f%llu_d%llu_p%llu_t%llx_%s_stencil.raw", dir.c_str(),
+                (unsigned long long)snap.frame, (unsigned long long)snap.draw, (unsigned long long)snap.pass,
+                (unsigned long long)snap.texture, snap.stage);
+            if (FILE* f = plat::fopen_utf8(path, "wb")) { uint32_t h[4] = {snap.w,snap.h,uint32_t(VK_FORMAT_D32_SFLOAT_S8_UINT),VK_IMAGE_ASPECT_STENCIL_BIT}; std::fwrite(h,4,4,f); std::fwrite(stencil,1,size_t(pixels),f); std::fclose(f); }
+            for (unsigned i = 0; i < 256; ++i) if (stencil_counts[i]) log("attachment probe: stencil stats stage=%s draw=%llu value=%u count=%llu",snap.stage,(unsigned long long)snap.draw,i,(unsigned long long)stencil_counts[i]);
+            p_vkUnmapMemory(vk_device(), snap.memory);
+        }
+        p_vkDestroyBuffer(vk_device(), snap.buffer, nullptr);
+        p_vkFreeMemory(vk_device(), snap.memory, nullptr);
+    }
+    g_depth_stencil_snaps.clear();
     for (Snap& snap : g_snaps) {
         void* p = nullptr;
         if (snap.raw_format == VK_FORMAT_R16G16B16A16_SFLOAT &&
