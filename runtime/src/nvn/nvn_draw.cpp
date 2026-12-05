@@ -2481,7 +2481,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             }
         }
         if (first) {
-            probe_log_consumer_state(g_stats.done, first, t, vs, fs);
+            // The selected A/B draw already logged its effective state immediately before execution.
+            if (!probe_ds_selected) probe_log_consumer_state(g_stats.done, first, t, vs, fs);
             g_probe_consumer_outputs |= first;
             g_probe_consumer_sources |= first;
             for (uint32_t k = 0; k < g_probe_count; ++k) if (first & (1u << k)) {
