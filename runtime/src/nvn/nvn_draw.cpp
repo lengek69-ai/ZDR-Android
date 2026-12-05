@@ -1978,7 +1978,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         GpuImage* ds = image_of(tt.depth);
         if (ds)
             debug_probe_depth_stencil(cb, *ds, 54658, g_pass_serial, g_frame.load(),
-                                      "before_d54658", tt.depth);
+                                      "before_d54658", tt.depth, tt.views.level[8], tt.views.layer[8]);
         else
             log("attachment probe: before_d54658 depth/stencil capture skipped: no image for texture %llx",
                 (unsigned long long)tt.depth);
@@ -2597,7 +2597,9 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             debug_probe_snapshot(cb,*out,selected,g_pass_serial,g_frame.load(),stage,t.colors[0],out->format,
                                  t.views.level[0],t.views.layer[0],UINT32_MAX,0);
         }
-        if (selected == 54658 && ds) debug_probe_depth_stencil(cb,*ds,selected,g_pass_serial,g_frame.load(),"after_d54658",tt.depth);
+        if (selected == 54658 && ds)
+            debug_probe_depth_stencil(cb, *ds, selected, g_pass_serial, g_frame.load(),
+                                      "after_d54658", tt.depth, tt.views.level[8], tt.views.layer[8]);
     }
     if (g_pass_draws++ == 0 && (exp_render_pass() & 4)) pass_end_only(cb, 9);  // NX_EXP_RP split: one more store and load
     if (gpu_profile_on())
