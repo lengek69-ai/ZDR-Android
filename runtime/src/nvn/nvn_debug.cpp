@@ -647,9 +647,13 @@ void debug_probe_snapshot(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint
 void debug_probe_depth_stencil(VkCommandBuffer cb, GpuImage& img, uint64_t draw, uint64_t pass,
                                uint64_t frame, const char* stage, uint64_t texture,
                                uint32_t level, uint32_t layer) {
-    if (!img.image || !(img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || !(img.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
-        log("attachment probe: skip depth/stencil capture stage=%s draw=%llu: image missing or lacks both aspects",
-            stage ? stage : "ds", (unsigned long long)draw);
+    const bool has_depth = (img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const bool has_stencil = (img.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    if (!img.image || !has_depth || !has_stencil) {
+        log("attachment probe: skip depth/stencil capture stage=%s draw=%llu texture=%llx image=%p format=%d aspect=0x%x depth=%u stencil=%u extent=%ux%u levels=%u layers=%u",
+            stage ? stage : "ds", (unsigned long long)draw, (unsigned long long)texture,
+            (void*)img.image, int(img.format), img.aspect, has_depth, has_stencil,
+            img.width, img.height, img.levels, img.layers);
         return;
     }
     // The readback layout below is specifically D32_SFLOAT_S8_UINT: 4 bytes of depth
