@@ -1971,10 +1971,17 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     check_vertex_ranges(vs, fs, indexed, c, in);  // NX_CHECK_VERTS (nvn_written.cpp)
     const bool probe_pre_ds = probe_split_draw(g_stats.done + 1) && g_stats.done + 1 == 54658 &&
         vs && fs && vs->hash == "4a22862d934f0fcd" && fs->hash == "93baaf400f4980ca" && tt.depth;
-    if (probe_pre_ds && g_rendering) {
+    if (probe_pre_ds) {
+        // The preceding six-MRT pass may already have ended above when the consumer changed targets.
+        // Capture the selected depth/stencil image either way, immediately before this draw's pass begins.
+        if (g_rendering) draw_end_rendering(cb, 6);
         GpuImage* ds = image_of(tt.depth);
-        draw_end_rendering(cb, 6);
-        if (ds) debug_probe_depth_stencil(cb, *ds, 54658, g_pass_serial, g_frame.load(), "before_d54658", tt.depth);
+        if (ds)
+            debug_probe_depth_stencil(cb, *ds, 54658, g_pass_serial, g_frame.load(),
+                                      "before_d54658", tt.depth);
+        else
+            log("attachment probe: before_d54658 depth/stencil capture skipped: no image for texture %llx",
+                (unsigned long long)tt.depth);
     }
     if (!g_rendering) {
         GpuImage* c0_pre = tt.color_count && tt.colors[0] ? image_of(tt.colors[0]) : nullptr;
@@ -2016,6 +2023,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
 
     bool probe_ds_override = false;
+    bool probe_ds_selected = false;
     bool saved_depth_test = g_state.depth.depth_test, saved_stencil_test = g_state.depth.stencil_test;
     std::string probe_ds_mode;
     if (g_stats.done + 1 == 54658 && probe_split_draw(54658) && vs && fs &&
@@ -2025,6 +2033,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         if (probe_ds_mode == "depth_off" || probe_ds_mode == "both_off") g_state.depth.depth_test = false;
         if (probe_ds_mode == "stencil_off" || probe_ds_mode == "both_off") g_state.depth.stencil_test = false;
         if (probe_ds_mode == "baseline" || probe_ds_mode == "depth_off" || probe_ds_mode == "stencil_off" || probe_ds_mode == "both_off") {
+            probe_ds_selected = true;
             probe_ds_override = probe_ds_mode != "baseline";
             if (probe_ds_override) ++replay::g_pipeline_state_version, ++replay::g_dynamic_state_version;
             log("attachment probe: DS A/B draw=54658 mode=%s requested depthTest=%u stencilTest=%u (temporary; restored after draw)",
@@ -2378,6 +2387,10 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     vp.y += vp.height, vp.height = -vp.height;
     set_dynamic(cb, vp, sc, tt, mode, indexed, tex_empty);
     }
+    // Log the effective state while the selected A/B state is still active. The post-draw
+    // snapshot runs after the temporary state has been restored and would otherwise log baseline state.
+    if (probe_ds_selected)
+        probe_log_consumer_state(g_stats.done + 1, 0x2f, t, vs, fs);
 
     trace_skin(indexed, c, vs, fs);
     bool probe_coverage_query = false;
@@ -2574,7 +2587,6 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 g_bound.write_mask[k],g_bound.blend_enable[k],int(eq.srcColorBlendFactor),int(eq.dstColorBlendFactor),
                 int(eq.srcAlphaBlendFactor),int(eq.dstAlphaBlendFactor),int(eq.colorBlendOp),int(eq.alphaBlendOp));
         }
-        if (selected == 54658) probe_log_consumer_state(selected, 0x2f, t, vs, fs);
         GpuImage* out = t.color_count && t.colors[0] ? image_of(t.colors[0]) : nullptr;
         GpuImage* ds = tt.depth ? image_of(tt.depth) : nullptr;
         draw_end_rendering(cb, 6);
