@@ -2130,11 +2130,19 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
 
     const bool tex_empty = g_textures.active_bindings().empty();
     const bool ui_draw = live_ui_draw(tt);
+    // Diagnostic: the cached additive-light pipeline was found with a zero colour mask.
+    // Force its outputs on only when explicitly requested, without changing other passes.
+    static const bool s_force_dread_light_mask = [] {
+        const char* e = std::getenv("NX_FORCE_DREAD_LIGHT_MASK");
+        return e && e[0] == '1';
+    }();
+    const bool force_dread_light_mask =
+        s_force_dread_light_mask && vs && fs && vs->hash == "be879866d70a5863" && fs->hash == "681569fae6b86c4a";
     if (uw_on() && s_uw_cam_patch && !g_uw_wide && s_cached_c0_is_bgra8_rt) {
         uw_ui_vertex_shader(vs);
     }
     static const bool s_diag_stats_on = std::getenv("NX_RESTART_STATS") != nullptr || std::getenv("NX_FRAME_DRAWS") != nullptr;
-    const bool allow_fast_pipe = !probe_ds_override && !g_uw_wide && !live_flags() && !__builtin_expect(s_uw_trace.active, 0) && !__builtin_expect(s_diag_stats_on, 0);
+    const bool allow_fast_pipe = !force_dread_light_mask && !probe_ds_override && !g_uw_wide && !live_flags() && !__builtin_expect(s_uw_trace.active, 0) && !__builtin_expect(s_diag_stats_on, 0);
     const size_t pf_bucket = (((reinterpret_cast<uintptr_t>(vs) >> 4) ^ (reinterpret_cast<uintptr_t>(fs) >> 3) ^
                                (reinterpret_cast<uintptr_t>(fs) >> 11) ^ (s_cached_pipe_hash_lo >> 17) ^ eff_mode) &
                               (kPipeFastBuckets - 1));
@@ -2176,6 +2184,16 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         std::copy_n(g_state.streams.begin(), key.stream_count, key.streams);
         key.color = g_state.color, key.polygon = g_state.polygon;
         effective_draw_state_overrides(tt, tex_empty, key.blend, key.mask, key.depth);
+        if (force_dread_light_mask) {
+            const uint8_t previous = key.mask.mask[0];
+            for (uint32_t k = 0; k < std::min<uint32_t>(tt.color_count, 8); k++) key.mask.mask[k] = 0xF;
+            static bool logged = false;
+            if (!logged) {
+                log("nvn: NX_FORCE_DREAD_LIGHT_MASK matched VS=%s FS=%s colors=%u oldMask0=%#x newMask0=0xf",
+                    vs->hash.c_str(), fs->hash.c_str(), tt.color_count, unsigned(previous));
+                logged = true;
+            }
+        }
         key.restart = effective_primitive_restart(mode, indexed) ? 1 : 0;
         if (indexed && g_state.restart) restart_stats(mode, c);
         frame_draws(vs, indexed ? uint64_t(c.i[0]) : uint64_t(c.i[1]));
