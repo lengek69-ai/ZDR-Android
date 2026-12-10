@@ -381,7 +381,7 @@ struct ColorStateInfo {
     uint32_t alpha_test = 0, logic_op = 0;
 };
 struct ChannelMaskInfo {
-    uint8_t mask[8] = {};  // bit 0 r, 1 g, 2 b, 3 a
+    uint8_t mask[8] = {0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF};  // NVN default: all channels enabled (bit 0 r, 1 g, 2 b, 3 a)
 };
 struct DepthStencilInfo {
     uint8_t depth_test = 0, depth_write = 0, stencil_test = 0;
