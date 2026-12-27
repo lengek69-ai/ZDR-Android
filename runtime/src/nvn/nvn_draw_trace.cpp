@@ -454,6 +454,30 @@ void trace_draw(const Targets& t, uint32_t mode, bool indexed, const Cmd& c, con
         log("nvn: huge draw %llu: vs %s fs %s %s count %u x%u", (unsigned long long)g_stats.done, vs->hash.c_str(),
             fs ? fs->hash.c_str() : "-", indexed ? "indexed" : "arrays", count, instances);
     trace_cube_draw(t, vs, fs, tex_bindings, handles);
+    // NX_TRACE_CAMERA=1: first depth-tested, depth-writing draw for each vertex shader (32 shaders max).
+    // Dumps reflected vertex uniform blocks so the game's projection/view matrix can be identified before patching.
+    static const bool trace_camera = std::getenv("NX_TRACE_CAMERA") != nullptr;
+    static std::set<std::string> camera_seen;
+    if (trace_camera && vs && g_state.depth.depth_test && g_state.depth.depth_write &&
+        camera_seen.size() < 32 && camera_seen.insert(vs->hash).second) {
+        log("camera: draw %llu VS %s FS %s inputs %zu", (unsigned long long)g_stats.done,
+            vs->hash.c_str(), fs ? fs->hash.c_str() : "-", vs->refl.inputs.size());
+        for (const DescriptorBinding& b : vs->refl.bindings) {
+            if (b.nvn.source != NvnSource::UniformBlock || b.nvn.index < 0 || b.nvn.index >= 18) continue;
+            const Range& u = g_state.uniforms[0][b.nvn.index];
+            const uint8_t* p = u.address ? guest_bytes(u.address) : nullptr;
+            log("camera:   block %s binding=%d bank=%d address=%llx size=%llu%s",
+                b.name.c_str(), b.nvn.index, b.nvn.bank, (unsigned long long)u.address,
+                (unsigned long long)u.size, p ? "" : " (unavailable)");
+            if (!p) continue;
+            const uint32_t rows = uint32_t(std::min<uint64_t>(u.size / 16, 16));
+            for (uint32_t row = 0; row < rows; ++row) {
+                float v[4];
+                std::memcpy(v, p + row * 16, sizeof v);
+                log("camera:     %02u: %.7g %.7g %.7g %.7g", row, v[0], v[1], v[2], v[3]);
+            }
+        }
+    }
     frame_sig_draw(t, indexed, count, instances, fs, tex_bindings, handles);
     const bool hud_dump = hud_dump_due() && g_hud_target;
     if (draws_trace_due() || hud_dump) draw_trace_line(t, indexed, c, vs, fs, tex_bindings, handles);
